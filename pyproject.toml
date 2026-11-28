@@ -1,0 +1,23 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lite-paged-infer"
+version = "0.1.0"
+description = "Lightweight LLM inference engine from scratch in PyTorch featuring PagedAttention, Block-level Prefix Caching, and Continuous Batching."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "torch>=2.2.0",
+    "numpy>=1.24.0",
+    "safetensors>=0.4.0",
+    "matplotlib>=3.7.0",
+]
+
+[project.optional-dependencies]
+hf = ["transformers>=4.40.0"]
+dev = ["pytest>=7.4.0"]
+
+[tool.setuptools.packages.find]
+where = ["src"]

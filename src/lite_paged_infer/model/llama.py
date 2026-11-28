@@ -1,0 +1,291 @@
+from __future__ import annotations
+
+from typing import TYPE_CHECKING
+
+import torch
+import torch.nn as nn
+
+from lite_paged_infer.model.config import ModelConfig
+from lite_paged_infer.model.layers import CausalSelfAttention, RMSNorm, RotaryEmbedding, SwiGLU
+
+if TYPE_CHECKING:
+    from lite_paged_infer.kv_cache.cache_pool import (
+        PagedBatchMetadata,
+        PagedKVCachePool,
+        StaticKVCachePool,
+    )
+
+
+class DecoderBlock(nn.Module):
+    """Pre-norm Transformer decoder block (RMSNorm -> GQA -> Residual -> RMSNorm -> SwiGLU)."""
+
+    def __init__(self, config: ModelConfig, layer_idx: int) -> None:
+        super().__init__()
+        self.input_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.self_attn = CausalSelfAttention(config, layer_idx=layer_idx)
+        self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        self.mlp = SwiGLU(config.hidden_size, config.intermediate_size)
+
+    def forward_dense(
+        self,
+        hidden_states: torch.Tensor,
+        position_ids: torch.Tensor,
+        rotary_emb: RotaryEmbedding,
+        attention_mask: torch.Tensor | None = None,
+        cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        residual = hidden_states
+        hidden_states = self.self_attn.forward_dense(
+            self.input_layernorm(hidden_states),
+            position_ids=position_ids,
+            rotary_emb=rotary_emb,
+            attention_mask=attention_mask,
+            cos_sin=cos_sin,
+        )
+        hidden_states = residual + hidden_states
+        hidden_states = hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
+        return hidden_states
+
+    def forward_static_cache(
+        self,
+        hidden_states: torch.Tensor,
+        position_ids: torch.Tensor,
+        rotary_emb: RotaryEmbedding,
+        static_pool: StaticKVCachePool,
+        slot_indices: torch.Tensor,
+        write_start: int,
+        kv_valid_mask: torch.Tensor,
+        cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        precomputed_attn_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        residual = hidden_states
+        hidden_states = self.self_attn.forward_static_cache(
+            self.input_layernorm(hidden_states),
+            position_ids=position_ids,
+            rotary_emb=rotary_emb,
+            static_pool=static_pool,
+            slot_indices=slot_indices,
+            write_start=write_start,
+            kv_valid_mask=kv_valid_mask,
+            cos_sin=cos_sin,
+            precomputed_attn_mask=precomputed_attn_mask,
+        )
+        hidden_states = residual + hidden_states
+        hidden_states = hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
+        return hidden_states
+
+    def forward_paged(
+        self,
+        hidden_states: torch.Tensor,
+        position_ids: torch.Tensor,
+        rotary_emb: RotaryEmbedding,
+        paged_pool: PagedKVCachePool,
+        batch_meta: PagedBatchMetadata,
+        cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
+        residual = hidden_states
+        hidden_states = self.self_attn.forward_paged(
+            self.input_layernorm(hidden_states),
+            position_ids=position_ids,
+            rotary_emb=rotary_emb,
+            paged_pool=paged_pool,
+            batch_meta=batch_meta,
+            cos_sin=cos_sin,
+        )
+        hidden_states = residual + hidden_states
+        hidden_states = hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
+        return hidden_states
+
+
+class DecoderModel(nn.Module):
+    """Stack of DecoderBlock layers with token embeddings and shared RoPE cache."""
+
+    def __init__(self, config: ModelConfig) -> None:
+        super().__init__()
+        self.config = config
+        self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size)
+        self.layers = nn.ModuleList(
+            [DecoderBlock(config, layer_idx=i) for i in range(config.num_hidden_layers)]
+        )
+        self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+        assert config.head_dim is not None
+        self.rotary_emb = RotaryEmbedding(
+            head_dim=config.head_dim,
+            max_position_embeddings=config.max_position_embeddings,
+            base=config.rope_theta,
+        )
+
+    def forward_dense(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        bsz, seq_len = input_ids.shape
+        if position_ids is None:
+            position_ids = (
+                torch.arange(seq_len, device=input_ids.device, dtype=torch.long)
+                .unsqueeze(0)
+                .expand(bsz, seq_len)
+            )
+        cos_sin = self.rotary_emb.get_cos_sin(position_ids)
+        hidden_states = self.embed_tokens(input_ids)
+        for layer in self.layers:
+            hidden_states = layer.forward_dense(
+                hidden_states,
+                position_ids=position_ids,
+                rotary_emb=self.rotary_emb,
+                attention_mask=attention_mask,
+                cos_sin=cos_sin,
+            )
+        return self.norm(hidden_states)
+
+    def forward_static_cache(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        static_pool: StaticKVCachePool,
+        slot_indices: torch.Tensor,
+        write_start: int,
+        kv_valid_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        q_len = input_ids.shape[1]
+        total_kv_len = write_start + q_len
+        cos_sin = self.rotary_emb.get_cos_sin(position_ids)
+        valid_kv = kv_valid_mask[:, :total_kv_len]
+        if q_len == 1:
+            attn_mask = valid_kv[:, None, None, :]
+        else:
+            q_pos = torch.arange(write_start, total_kv_len, device=input_ids.device)[:, None]
+            k_pos = torch.arange(total_kv_len, device=input_ids.device)[None, :]
+            attn_mask = valid_kv[:, None, None, :] & (k_pos <= q_pos)[None, None, :, :]
+        has_valid_key = attn_mask.any(dim=-1, keepdim=True)
+        safe_mask = torch.where(has_valid_key, attn_mask, torch.ones_like(attn_mask))
+
+        hidden_states = self.embed_tokens(input_ids)
+        for layer in self.layers:
+            hidden_states = layer.forward_static_cache(
+                hidden_states,
+                position_ids=position_ids,
+                rotary_emb=self.rotary_emb,
+                static_pool=static_pool,
+                slot_indices=slot_indices,
+                write_start=write_start,
+                kv_valid_mask=kv_valid_mask,
+                cos_sin=cos_sin,
+                precomputed_attn_mask=safe_mask,
+            )
+        return self.norm(hidden_states)
+
+    def forward_paged(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        paged_pool: PagedKVCachePool,
+        batch_meta: PagedBatchMetadata,
+    ) -> torch.Tensor:
+        cos_sin = self.rotary_emb.get_cos_sin(position_ids)
+        batch_meta.ensure_attention_masks(paged_pool.block_size)
+        hidden_states = self.embed_tokens(input_ids)
+        for layer in self.layers:
+            hidden_states = layer.forward_paged(
+                hidden_states,
+                position_ids=position_ids,
+                rotary_emb=self.rotary_emb,
+                paged_pool=paged_pool,
+                batch_meta=batch_meta,
+                cos_sin=cos_sin,
+            )
+        return self.norm(hidden_states)
+
+
+class DecoderCausalLM(nn.Module):
+    """Causal Language Model wrapper with tied/untied LM head and multi-backend execution."""
+
+    def __init__(self, config: ModelConfig) -> None:
+        super().__init__()
+        self.config = config
+        self.model = DecoderModel(config)
+        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+        if config.tie_word_embeddings:
+            self.lm_head.weight = self.model.embed_tokens.weight
+
+    def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        return self.lm_head(hidden_states)
+
+    @torch.inference_mode()
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor | None = None,
+        attention_mask: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        hidden = self.model.forward_dense(
+            input_ids, position_ids=position_ids, attention_mask=attention_mask
+        )
+        return self.compute_logits(hidden)
+
+    @torch.inference_mode()
+    def forward_static_cache(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        static_pool: StaticKVCachePool,
+        slot_indices: torch.Tensor,
+        write_start: int,
+        kv_valid_mask: torch.Tensor,
+    ) -> torch.Tensor:
+        hidden = self.model.forward_static_cache(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            static_pool=static_pool,
+            slot_indices=slot_indices,
+            write_start=write_start,
+            kv_valid_mask=kv_valid_mask,
+        )
+        return self.compute_logits(hidden[:, -1, :])
+
+    @torch.inference_mode()
+    def forward_paged(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        paged_pool: PagedKVCachePool,
+        batch_meta: PagedBatchMetadata,
+    ) -> torch.Tensor:
+        """Run ragged forward pass and return logits ONLY for sampled token positions."""
+        hidden = self.model.forward_paged(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            paged_pool=paged_pool,
+            batch_meta=batch_meta,
+        )
+        if batch_meta.sample_indices.numel() == 0:
+            return hidden.new_empty((0, self.config.vocab_size))
+        sampled_hidden = hidden[batch_meta.sample_indices]
+        return self.compute_logits(sampled_hidden)
+
+    @classmethod
+    def from_random(
+        cls,
+        config: ModelConfig,
+        device: torch.device | str = "cpu",
+        dtype: torch.dtype = torch.float32,
+        seed: int = 42,
+    ) -> "DecoderCausalLM":
+        """Create a deterministic randomly initialized model for benchmarks and unit tests."""
+        gen = torch.Generator(device="cpu").manual_seed(seed)
+        model = cls(config)
+        with torch.no_grad():
+            for name, param in model.named_parameters():
+                if "norm.weight" in name or "layernorm.weight" in name:
+                    param.fill_(1.0)
+                elif name.endswith(".bias"):
+                    param.zero_()
+                else:
+                    std = 0.02
+                    vals = torch.randn(param.shape, generator=gen, dtype=torch.float32) * std
+                    param.copy_(vals)
+            if config.tie_word_embeddings:
+                model.lm_head.weight = model.model.embed_tokens.weight
+        return model.to(device=device, dtype=dtype).eval()

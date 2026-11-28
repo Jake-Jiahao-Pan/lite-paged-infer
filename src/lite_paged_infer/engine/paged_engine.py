@@ -1,0 +1,205 @@
+from __future__ import annotations
+
+import time
+from typing import Iterable
+
+import torch
+
+from lite_paged_infer.engine.request import (
+    EngineRunMetrics,
+    GenerationRequest,
+    aggregate_metrics,
+    sample_tokens,
+)
+from lite_paged_infer.engine.scheduler import (
+    ContinuousBatchScheduler,
+    ScheduledChunk,
+    SchedulerConfig,
+)
+from lite_paged_infer.kv_cache.block_manager import BlockManager
+from lite_paged_infer.kv_cache.cache_pool import PagedBatchMetadata, PagedKVCachePool
+from lite_paged_infer.model.llama import DecoderCausalLM
+
+
+def _pad_block_tables(
+    tables: list[list[int]], device: torch.device
+) -> torch.Tensor:
+    if not tables:
+        return torch.empty((0, 0), dtype=torch.long, device=device)
+    max_len = max(len(t) for t in tables)
+    padded = [t + [0] * (max_len - len(t)) for t in tables]
+    return torch.tensor(padded, dtype=torch.long, device=device)
+
+
+class PagedLLMEngine:
+    """Continuous-batching LLM inference engine backed by Paged KV Cache & Prefix Caching."""
+
+    def __init__(
+        self,
+        model: DecoderCausalLM,
+        num_blocks: int = 512,
+        block_size: int = 16,
+        max_num_seqs: int = 32,
+        max_num_batched_tokens: int = 2048,
+        enable_prefix_caching: bool = True,
+        enable_chunked_prefill: bool = True,
+        kv_dtype: torch.dtype | None = None,
+    ) -> None:
+        self.model = model
+        self.config = model.config
+        first_param = next(model.parameters())
+        self.device = first_param.device
+        self.dtype = kv_dtype if kv_dtype is not None else first_param.dtype
+
+        self.kv_pool = PagedKVCachePool(
+            config=self.config,
+            num_blocks=num_blocks,
+            block_size=block_size,
+            device=self.device,
+            dtype=self.dtype,
+        )
+        self.block_manager = BlockManager(
+            num_blocks=num_blocks,
+            block_size=block_size,
+            enable_prefix_caching=enable_prefix_caching,
+        )
+        self.scheduler = ContinuousBatchScheduler(
+            config=SchedulerConfig(
+                max_num_seqs=max_num_seqs,
+                max_num_batched_tokens=max_num_batched_tokens,
+                enable_chunked_prefill=enable_chunked_prefill,
+            ),
+            block_manager=self.block_manager,
+        )
+
+    def _build_batch(
+        self, prefill_chunks: list[ScheduledChunk], decode_chunks: list[ScheduledChunk]
+    ) -> tuple[torch.Tensor, torch.Tensor, PagedBatchMetadata, list[GenerationRequest]]:
+        input_ids: list[int] = []
+        position_ids: list[int] = []
+        slot_mapping: list[int] = []
+        sample_indices: list[int] = []
+        sampled_requests: list[GenerationRequest] = []
+
+        prefill_q_lens: list[int] = []
+        prefill_kv_lens: list[int] = []
+        prefill_tables: list[list[int]] = []
+
+        decode_tables: list[list[int]] = []
+        decode_context_lens: list[int] = []
+
+        # Order: all prefill tokens first, then all decode tokens (contiguous slice split in attention).
+        for chunk in prefill_chunks + decode_chunks:
+            req = chunk.request
+            all_tokens = req.all_token_ids
+            start_pos = self.block_manager.get_num_computed_tokens(req.request_id)
+            slots = self.block_manager.prepare_slots(req.request_id, all_tokens, chunk.num_tokens)
+            end_pos = start_pos + chunk.num_tokens
+
+            input_ids.extend(all_tokens[start_pos:end_pos])
+            position_ids.extend(range(start_pos, end_pos))
+            slot_mapping.extend(slots)
+
+            if chunk.will_sample:
+                sample_indices.append(len(input_ids) - 1)
+                sampled_requests.append(req)
+
+            block_ids = self.block_manager.get_block_ids(req.request_id)
+            if chunk.is_prefill:
+                prefill_q_lens.append(chunk.num_tokens)
+                prefill_kv_lens.append(end_pos)
+                prefill_tables.append(list(block_ids))
+            else:
+                decode_tables.append(list(block_ids))
+                decode_context_lens.append(end_pos)
+
+        input_tensor = torch.tensor(input_ids, dtype=torch.long, device=self.device)
+        pos_tensor = torch.tensor(position_ids, dtype=torch.long, device=self.device)
+        meta = PagedBatchMetadata(
+            slot_mapping=torch.tensor(slot_mapping, dtype=torch.long, device=self.device),
+            sample_indices=torch.tensor(sample_indices, dtype=torch.long, device=self.device),
+            prefill_q_lens=prefill_q_lens,
+            prefill_kv_lens=prefill_kv_lens,
+            prefill_block_tables=_pad_block_tables(prefill_tables, self.device),
+            decode_block_tables=_pad_block_tables(decode_tables, self.device),
+            decode_context_lens=torch.tensor(
+                decode_context_lens, dtype=torch.long, device=self.device
+            ),
+        )
+        return input_tensor, pos_tensor, meta, sampled_requests
+
+    def step(self, seed: int = 0) -> list[GenerationRequest]:
+        """Execute one continuous-batching iteration and return requests finished in this step."""
+        sched_out = self.scheduler.schedule()
+        if sched_out.is_empty:
+            return []
+
+        input_ids, position_ids, meta, sampled_requests = self._build_batch(
+            sched_out.prefill_chunks, sched_out.decode_chunks
+        )
+        logits = self.model.forward_paged(
+            input_ids=input_ids,
+            position_ids=position_ids,
+            paged_pool=self.kv_pool,
+            batch_meta=meta,
+        )
+        gen = torch.Generator(device=self.device).manual_seed(seed)
+        next_tokens = sample_tokens(
+            logits, [req.sampling_params for req in sampled_requests], generator=gen
+        )
+        now = time.perf_counter()
+        finished: list[GenerationRequest] = []
+        for req, tok in zip(sampled_requests, next_tokens):
+            if req.append_output_token(tok, timestamp=now, eos_token_id=self.config.eos_token_id):
+                self.scheduler.finish_request(req)
+                finished.append(req)
+        return finished
+
+    def generate(
+        self, requests: Iterable[GenerationRequest], seed: int = 0
+    ) -> EngineRunMetrics:
+        """Run all requests through the continuous-batching loop and collect metrics."""
+        req_list = list(requests)
+        if not req_list:
+            raise ValueError("requests must not be empty")
+
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+            torch.cuda.reset_peak_memory_stats(self.device)
+
+        start_time = time.perf_counter()
+        for req in req_list:
+            req.arrival_time = start_time
+            self.scheduler.add_request(req)
+
+        util_samples: list[float] = []
+        step_idx = 0
+        while self.scheduler.has_unfinished_requests():
+            self.step(seed=seed + step_idx)
+            util_samples.append(self.block_manager.memory_utilization())
+            step_idx += 1
+
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+            peak_vram_mb = torch.cuda.max_memory_allocated(self.device) / (1024.0 * 1024.0)
+        else:
+            peak_vram_mb = 0.0
+
+        total_time_s = time.perf_counter() - start_time
+        allocator = self.block_manager.allocator
+        hit_rate = (
+            allocator.prefix_cache_hits / allocator.prefix_cache_lookups
+            if allocator.prefix_cache_lookups > 0
+            else 0.0
+        )
+        avg_util = sum(util_samples) / len(util_samples) if util_samples else 0.0
+
+        return aggregate_metrics(
+            engine_name="PagedContinuousEngine",
+            requests=req_list,
+            total_time_s=total_time_s,
+            peak_vram_mb=peak_vram_mb,
+            kv_pool_allocated_mb=self.kv_pool.allocated_bytes() / (1024.0 * 1024.0),
+            avg_kv_utilization=avg_util,
+            prefix_cache_hit_rate=hit_rate,
+        )

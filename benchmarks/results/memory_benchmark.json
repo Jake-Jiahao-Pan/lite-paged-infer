@@ -1,0 +1,54 @@
+{
+  "model": "Qwen2.5-0.5B (fp16 KV)",
+  "kv_budget_mb": 256.0,
+  "bytes_per_token_kv": 12288,
+  "max_model_len_static": 1024,
+  "static": {
+    "max_concurrent_seqs": 21,
+    "useful_tokens": 3002,
+    "reserved_token_slots": 21504,
+    "utilization_pct": 13.960193452380953,
+    "waste_pct": 86.03980654761905
+  },
+  "paged_by_block_size": [
+    {
+      "block_size": 4,
+      "max_concurrent_seqs": 96,
+      "useful_tokens": 21558,
+      "allocated_token_slots": 21688,
+      "utilization_pct": 99.40059018812246,
+      "internal_fragmentation_pct": 0.5994098118775382
+    },
+    {
+      "block_size": 8,
+      "max_concurrent_seqs": 95,
+      "useful_tokens": 21462,
+      "allocated_token_slots": 21800,
+      "utilization_pct": 98.44954128440368,
+      "internal_fragmentation_pct": 1.5504587155963256
+    },
+    {
+      "block_size": 16,
+      "max_concurrent_seqs": 92,
+      "useful_tokens": 20585,
+      "allocated_token_slots": 21280,
+      "utilization_pct": 96.73402255639097,
+      "internal_fragmentation_pct": 3.265977443609025
+    },
+    {
+      "block_size": 32,
+      "max_concurrent_seqs": 91,
+      "useful_tokens": 19989,
+      "allocated_token_slots": 21536,
+      "utilization_pct": 92.81667904903418,
+      "internal_fragmentation_pct": 7.183320950965822
+    }
+  ],
+  "paged_prefix_cache_shared_256": {
+    "block_size": 16,
+    "max_concurrent_seqs": 198,
+    "logical_tokens_served": 70778,
+    "physical_token_slots_used": 21824,
+    "effective_capacity_pct": 324.3126832844575
+  }
+}
