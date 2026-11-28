@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 hf = ["transformers>=4.40.0"]
+triton = ["triton>=3.0.0"]
 dev = ["pytest>=7.4.0"]
 
 [tool.setuptools.packages.find]

@@ -44,12 +44,19 @@ class PagedLLMEngine:
         enable_prefix_caching: bool = True,
         enable_chunked_prefill: bool = True,
         kv_dtype: torch.dtype | None = None,
+        use_triton: bool = False,
     ) -> None:
         self.model = model
         self.config = model.config
         first_param = next(model.parameters())
         self.device = first_param.device
         self.dtype = kv_dtype if kv_dtype is not None else first_param.dtype
+        self.use_triton = use_triton
+        if self.use_triton:
+            from lite_paged_infer.kernels.triton_rmsnorm import TRITON_AVAILABLE
+
+            if not TRITON_AVAILABLE or self.device.type != "cuda":
+                raise RuntimeError("use_triton=True requires CUDA and the Triton package")
 
         self.kv_pool = PagedKVCachePool(
             config=self.config,
@@ -142,6 +149,7 @@ class PagedLLMEngine:
             position_ids=position_ids,
             paged_pool=self.kv_pool,
             batch_meta=meta,
+            use_triton=self.use_triton,
         )
         gen = torch.Generator(device=self.device).manual_seed(seed)
         next_tokens = sample_tokens(
@@ -195,7 +203,7 @@ class PagedLLMEngine:
         avg_util = sum(util_samples) / len(util_samples) if util_samples else 0.0
 
         return aggregate_metrics(
-            engine_name="PagedContinuousEngine",
+            engine_name="PagedTritonEngine" if self.use_triton else "PagedContinuousEngine",
             requests=req_list,
             total_time_s=total_time_s,
             peak_vram_mb=peak_vram_mb,

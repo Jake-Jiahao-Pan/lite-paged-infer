@@ -25,7 +25,11 @@ class RMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(hidden_size))
         self.eps = eps
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, use_triton: bool = False) -> torch.Tensor:
+        if use_triton:
+            from lite_paged_infer.kernels.triton_rmsnorm import triton_rms_norm
+
+            return triton_rms_norm(x, self.weight, self.eps)
         input_dtype = x.dtype
         x_fp32 = x.to(torch.float32)
         variance = x_fp32.pow(2).mean(dim=-1, keepdim=True)
@@ -232,6 +236,7 @@ class CausalSelfAttention(nn.Module):
         paged_pool: PagedKVCachePool,
         batch_meta: PagedBatchMetadata,
         cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
+        use_triton: bool = False,
     ) -> torch.Tensor:
         """Varlen ragged attention over non-contiguous physical KV blocks."""
         from lite_paged_infer.kv_cache.cache_pool import paged_attention_varlen
@@ -244,6 +249,7 @@ class CausalSelfAttention(nn.Module):
             v_cache=paged_pool.v_cache[self.layer_idx],
             batch_meta=batch_meta,
             scale=self.scale,
+            use_triton=use_triton,
         )
         attn_out = attn_out.reshape(hidden_states.shape[0], self.num_heads * self.head_dim)
         return self.o_proj(attn_out)

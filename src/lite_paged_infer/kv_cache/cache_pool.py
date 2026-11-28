@@ -270,13 +270,15 @@ def paged_attention_varlen(
     v_cache: torch.Tensor,
     batch_meta: PagedBatchMetadata,
     scale: float,
+    use_triton: bool = False,
 ) -> torch.Tensor:
     """Mixed prefill + decode attention over non-contiguous physical KV blocks."""
-    batch_meta.ensure_attention_masks(k_cache.shape[1])
     total_prefill_tokens = sum(batch_meta.prefill_q_lens)
     outputs: list[torch.Tensor] = []
 
     if batch_meta.num_prefill > 0:
+        if batch_meta.prefill_masks is None:
+            batch_meta.ensure_attention_masks(k_cache.shape[1])
         outputs.append(
             _paged_prefill_attention(
                 q_prefill=q[:total_prefill_tokens],
@@ -291,17 +293,35 @@ def paged_attention_varlen(
         )
 
     if batch_meta.num_decode > 0:
-        outputs.append(
-            _paged_decode_attention(
-                q_decode=q[total_prefill_tokens:],
-                k_cache=k_cache,
-                v_cache=v_cache,
-                decode_block_tables=batch_meta.decode_block_tables,
-                decode_context_lens=batch_meta.decode_context_lens,
-                decode_invalid_mask=batch_meta.decode_invalid_mask,
-                scale=scale,
+        if use_triton:
+            from lite_paged_infer.kernels.triton_paged_attention import (
+                triton_paged_decode_attention,
             )
-        )
+
+            outputs.append(
+                triton_paged_decode_attention(
+                    q_decode=q[total_prefill_tokens:],
+                    k_cache=k_cache,
+                    v_cache=v_cache,
+                    decode_block_tables=batch_meta.decode_block_tables,
+                    decode_context_lens=batch_meta.decode_context_lens,
+                    scale=scale,
+                )
+            )
+        else:
+            if batch_meta.decode_invalid_mask is None:
+                batch_meta.ensure_attention_masks(k_cache.shape[1])
+            outputs.append(
+                _paged_decode_attention(
+                    q_decode=q[total_prefill_tokens:],
+                    k_cache=k_cache,
+                    v_cache=v_cache,
+                    decode_block_tables=batch_meta.decode_block_tables,
+                    decode_context_lens=batch_meta.decode_context_lens,
+                    decode_invalid_mask=batch_meta.decode_invalid_mask,
+                    scale=scale,
+                )
+            )
 
     if len(outputs) == 1:
         return outputs[0]

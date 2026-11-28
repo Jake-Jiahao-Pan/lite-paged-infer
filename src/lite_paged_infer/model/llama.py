@@ -82,19 +82,51 @@ class DecoderBlock(nn.Module):
         paged_pool: PagedKVCachePool,
         batch_meta: PagedBatchMetadata,
         cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
-    ) -> torch.Tensor:
-        residual = hidden_states
-        hidden_states = self.self_attn.forward_paged(
-            self.input_layernorm(hidden_states),
+        residual: torch.Tensor | None = None,
+        use_triton: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if use_triton:
+            from lite_paged_infer.kernels.triton_rmsnorm import triton_fused_add_rms_norm
+
+            if residual is None:
+                normed = self.input_layernorm(hidden_states, use_triton=True)
+                residual = hidden_states
+            else:
+                normed, residual = triton_fused_add_rms_norm(
+                    hidden_states,
+                    residual,
+                    self.input_layernorm.weight,
+                    self.input_layernorm.eps,
+                )
+            attn_out = self.self_attn.forward_paged(
+                normed,
+                position_ids=position_ids,
+                rotary_emb=rotary_emb,
+                paged_pool=paged_pool,
+                batch_meta=batch_meta,
+                cos_sin=cos_sin,
+                use_triton=True,
+            )
+            mlp_in, residual = triton_fused_add_rms_norm(
+                attn_out,
+                residual,
+                self.post_attention_layernorm.weight,
+                self.post_attention_layernorm.eps,
+            )
+            return self.mlp(mlp_in), residual
+
+        base = hidden_states if residual is None else (residual + hidden_states)
+        attn_out = self.self_attn.forward_paged(
+            self.input_layernorm(base),
             position_ids=position_ids,
             rotary_emb=rotary_emb,
             paged_pool=paged_pool,
             batch_meta=batch_meta,
             cos_sin=cos_sin,
+            use_triton=False,
         )
-        hidden_states = residual + hidden_states
-        hidden_states = hidden_states + self.mlp(self.post_attention_layernorm(hidden_states))
-        return hidden_states
+        mid = base + attn_out
+        return self.mlp(self.post_attention_layernorm(mid)), mid
 
 
 class DecoderModel(nn.Module):
@@ -183,20 +215,32 @@ class DecoderModel(nn.Module):
         position_ids: torch.Tensor,
         paged_pool: PagedKVCachePool,
         batch_meta: PagedBatchMetadata,
+        use_triton: bool = False,
     ) -> torch.Tensor:
         cos_sin = self.rotary_emb.get_cos_sin(position_ids)
         batch_meta.ensure_attention_masks(paged_pool.block_size)
         hidden_states = self.embed_tokens(input_ids)
+        residual: torch.Tensor | None = None
         for layer in self.layers:
-            hidden_states = layer.forward_paged(
+            hidden_states, residual = layer.forward_paged(
                 hidden_states,
                 position_ids=position_ids,
                 rotary_emb=self.rotary_emb,
                 paged_pool=paged_pool,
                 batch_meta=batch_meta,
                 cos_sin=cos_sin,
+                residual=residual,
+                use_triton=use_triton,
             )
-        return self.norm(hidden_states)
+        assert residual is not None
+        if use_triton:
+            from lite_paged_infer.kernels.triton_rmsnorm import triton_fused_add_rms_norm
+
+            normed, _ = triton_fused_add_rms_norm(
+                hidden_states, residual, self.norm.weight, self.norm.eps
+            )
+            return normed
+        return self.norm(residual + hidden_states)
 
 
 class DecoderCausalLM(nn.Module):
@@ -252,6 +296,7 @@ class DecoderCausalLM(nn.Module):
         position_ids: torch.Tensor,
         paged_pool: PagedKVCachePool,
         batch_meta: PagedBatchMetadata,
+        use_triton: bool = False,
     ) -> torch.Tensor:
         """Run ragged forward pass and return logits ONLY for sampled token positions."""
         hidden = self.model.forward_paged(
@@ -259,6 +304,7 @@ class DecoderCausalLM(nn.Module):
             position_ids=position_ids,
             paged_pool=paged_pool,
             batch_meta=batch_meta,
+            use_triton=use_triton,
         )
         if batch_meta.sample_indices.numel() == 0:
             return hidden.new_empty((0, self.config.vocab_size))
