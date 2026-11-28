@@ -8,6 +8,24 @@ import torch.nn.functional as F
 from lite_paged_infer.model.config import ModelConfig
 
 
+def quantize_kv_int8(
+    x: torch.Tensor, scale_dtype: torch.dtype = torch.float16
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric per-token-per-head INT8 quantization for KV tensors [..., H_kv, D]."""
+    x_f32 = x.to(torch.float32)
+    max_abs = x_f32.abs().amax(dim=-1, keepdim=True)
+    scales = (max_abs / 127.0).clamp_min(1e-8)
+    q = torch.clamp(torch.round(x_f32 / scales), -127.0, 127.0).to(torch.int8)
+    return q, scales.squeeze(-1).to(scale_dtype)
+
+
+def dequantize_kv_int8(
+    q: torch.Tensor, scales: torch.Tensor, out_dtype: torch.dtype
+) -> torch.Tensor:
+    """Dequantize INT8 KV tensor [..., H_kv, D] using scales [..., H_kv]."""
+    return (q.to(torch.float32) * scales.to(torch.float32).unsqueeze(-1)).to(out_dtype)
+
+
 @dataclass
 class PagedBatchMetadata:
     """Tensor metadata describing one mixed prefill + decode step in PagedLLMEngine."""
@@ -52,7 +70,7 @@ class PagedBatchMetadata:
 
 
 class PagedKVCachePool:
-    """Contiguous GPU physical block pool shared across all sequences via BlockTables."""
+    """Contiguous GPU physical block pool supporting fp16/fp32 and symmetric INT8 KV storage."""
 
     def __init__(
         self,
@@ -61,8 +79,12 @@ class PagedKVCachePool:
         block_size: int = 16,
         device: torch.device | str = "cuda",
         dtype: torch.dtype = torch.float16,
+        kv_quant: str = "none",
     ) -> None:
         assert config.head_dim is not None
+        if kv_quant not in ("none", "int8"):
+            raise ValueError(f"Unsupported kv_quant={kv_quant!r}, expected 'none' or 'int8'")
+
         self.num_layers = config.num_hidden_layers
         self.num_blocks = num_blocks
         self.block_size = block_size
@@ -70,16 +92,32 @@ class PagedKVCachePool:
         self.head_dim = config.head_dim
         self.device = torch.device(device)
         self.dtype = dtype
+        self.kv_quant = kv_quant
 
+        storage_dtype = torch.int8 if kv_quant == "int8" else dtype
         shape = (num_blocks, block_size, self.num_kv_heads, self.head_dim)
         self.k_cache = [
-            torch.zeros(shape, device=self.device, dtype=self.dtype)
+            torch.zeros(shape, device=self.device, dtype=storage_dtype)
             for _ in range(self.num_layers)
         ]
         self.v_cache = [
-            torch.zeros(shape, device=self.device, dtype=self.dtype)
+            torch.zeros(shape, device=self.device, dtype=storage_dtype)
             for _ in range(self.num_layers)
         ]
+
+        if kv_quant == "int8":
+            scale_shape = (num_blocks, block_size, self.num_kv_heads)
+            self.k_scales: list[torch.Tensor] | None = [
+                torch.ones(scale_shape, device=self.device, dtype=dtype)
+                for _ in range(self.num_layers)
+            ]
+            self.v_scales: list[torch.Tensor] | None = [
+                torch.ones(scale_shape, device=self.device, dtype=dtype)
+                for _ in range(self.num_layers)
+            ]
+        else:
+            self.k_scales = None
+            self.v_scales = None
 
     def write_tokens(
         self,
@@ -93,18 +131,27 @@ class PagedKVCachePool:
             return
         k_flat = self.k_cache[layer_idx].view(-1, self.num_kv_heads, self.head_dim)
         v_flat = self.v_cache[layer_idx].view(-1, self.num_kv_heads, self.head_dim)
-        k_flat[slot_mapping] = k
-        v_flat[slot_mapping] = v
+        if self.kv_quant == "int8":
+            assert self.k_scales is not None and self.v_scales is not None
+            k_q, k_s = quantize_kv_int8(k, scale_dtype=self.dtype)
+            v_q, v_s = quantize_kv_int8(v, scale_dtype=self.dtype)
+            k_flat[slot_mapping] = k_q
+            v_flat[slot_mapping] = v_q
+            self.k_scales[layer_idx].view(-1, self.num_kv_heads)[slot_mapping] = k_s
+            self.v_scales[layer_idx].view(-1, self.num_kv_heads)[slot_mapping] = v_s
+        else:
+            k_flat[slot_mapping] = k
+            v_flat[slot_mapping] = v
 
     def allocated_bytes(self) -> int:
-        per_tensor = (
-            self.num_blocks
-            * self.block_size
-            * self.num_kv_heads
-            * self.head_dim
-            * torch.tensor([], dtype=self.dtype).element_size()
+        kv_bytes = sum(t.numel() * t.element_size() for t in self.k_cache) + sum(
+            t.numel() * t.element_size() for t in self.v_cache
         )
-        return 2 * self.num_layers * per_tensor
+        if self.k_scales is not None and self.v_scales is not None:
+            kv_bytes += sum(t.numel() * t.element_size() for t in self.k_scales) + sum(
+                t.numel() * t.element_size() for t in self.v_scales
+            )
+        return kv_bytes
 
 
 class StaticKVCachePool:
@@ -191,6 +238,8 @@ def _paged_prefill_attention(
     prefill_block_tables: torch.Tensor,
     prefill_masks: list[torch.Tensor | None] | None,
     scale: float,
+    k_scales: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute causal (and prefix-aware) attention for prefill segments from physical blocks."""
     _, block_size, num_kv_heads, head_dim = k_cache.shape
@@ -206,6 +255,11 @@ def _paged_prefill_attention(
         blk_ids = prefill_block_tables[idx, :num_needed_blocks]
         k_seq = k_cache[blk_ids].reshape(-1, num_kv_heads, head_dim)[:kv_len]
         v_seq = v_cache[blk_ids].reshape(-1, num_kv_heads, head_dim)[:kv_len]
+        if k_scales is not None and v_scales is not None:
+            ks_seq = k_scales[blk_ids].reshape(-1, num_kv_heads)[:kv_len]
+            vs_seq = v_scales[blk_ids].reshape(-1, num_kv_heads)[:kv_len]
+            k_seq = dequantize_kv_int8(k_seq, ks_seq, q_prefill.dtype)
+            v_seq = dequantize_kv_int8(v_seq, vs_seq, q_prefill.dtype)
 
         q_t = q_seq.transpose(0, 1).unsqueeze(0)  # [1, H_q, q_len, D]
         k_t = _expand_kv_heads(k_seq.transpose(0, 1).unsqueeze(0), num_q_heads)
@@ -235,6 +289,8 @@ def _paged_decode_attention(
     decode_context_lens: torch.Tensor,
     decode_invalid_mask: torch.Tensor | None,
     scale: float,
+    k_scales: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Vectorized batched decode PagedAttention across all active decode sequences."""
     num_decode, num_q_heads, head_dim = q_decode.shape
@@ -244,9 +300,13 @@ def _paged_decode_attention(
     max_blocks = decode_block_tables.shape[1]
     max_kv_len = max_blocks * block_size
 
-    # Gather [D, max_blocks, block_size, H_kv, D_h] -> [D, max_kv_len, H_kv, D_h]
     k_gathered = k_cache[decode_block_tables].reshape(num_decode, max_kv_len, num_kv_heads, head_dim)
     v_gathered = v_cache[decode_block_tables].reshape(num_decode, max_kv_len, num_kv_heads, head_dim)
+    if k_scales is not None and v_scales is not None:
+        ks_gathered = k_scales[decode_block_tables].reshape(num_decode, max_kv_len, num_kv_heads)
+        vs_gathered = v_scales[decode_block_tables].reshape(num_decode, max_kv_len, num_kv_heads)
+        k_gathered = dequantize_kv_int8(k_gathered, ks_gathered, q_decode.dtype)
+        v_gathered = dequantize_kv_int8(v_gathered, vs_gathered, q_decode.dtype)
 
     # Broadcast GQA heads without duplicating KV memory
     q_g = q_decode.view(num_decode, num_kv_heads, num_kv_groups, 1, head_dim)
@@ -271,6 +331,9 @@ def paged_attention_varlen(
     batch_meta: PagedBatchMetadata,
     scale: float,
     use_triton: bool = False,
+    k_scales: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
+    use_flash_decoding: bool = True,
 ) -> torch.Tensor:
     """Mixed prefill + decode attention over non-contiguous physical KV blocks."""
     total_prefill_tokens = sum(batch_meta.prefill_q_lens)
@@ -289,6 +352,8 @@ def paged_attention_varlen(
                 prefill_block_tables=batch_meta.prefill_block_tables,
                 prefill_masks=batch_meta.prefill_masks,
                 scale=scale,
+                k_scales=k_scales,
+                v_scales=v_scales,
             )
         )
 
@@ -306,6 +371,9 @@ def paged_attention_varlen(
                     decode_block_tables=batch_meta.decode_block_tables,
                     decode_context_lens=batch_meta.decode_context_lens,
                     scale=scale,
+                    k_scales=k_scales,
+                    v_scales=v_scales,
+                    use_flash_decoding=use_flash_decoding,
                 )
             )
         else:
@@ -320,6 +388,8 @@ def paged_attention_varlen(
                     decode_context_lens=batch_meta.decode_context_lens,
                     decode_invalid_mask=batch_meta.decode_invalid_mask,
                     scale=scale,
+                    k_scales=k_scales,
+                    v_scales=v_scales,
                 )
             )
 

@@ -84,6 +84,7 @@ class DecoderBlock(nn.Module):
         cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
         residual: torch.Tensor | None = None,
         use_triton: bool = False,
+        use_flash_decoding: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if use_triton:
             from lite_paged_infer.kernels.triton_rmsnorm import triton_fused_add_rms_norm
@@ -106,6 +107,7 @@ class DecoderBlock(nn.Module):
                 batch_meta=batch_meta,
                 cos_sin=cos_sin,
                 use_triton=True,
+                use_flash_decoding=use_flash_decoding,
             )
             mlp_in, residual = triton_fused_add_rms_norm(
                 attn_out,
@@ -124,6 +126,7 @@ class DecoderBlock(nn.Module):
             batch_meta=batch_meta,
             cos_sin=cos_sin,
             use_triton=False,
+            use_flash_decoding=use_flash_decoding,
         )
         mid = base + attn_out
         return self.mlp(self.post_attention_layernorm(mid)), mid
@@ -216,9 +219,11 @@ class DecoderModel(nn.Module):
         paged_pool: PagedKVCachePool,
         batch_meta: PagedBatchMetadata,
         use_triton: bool = False,
+        use_flash_decoding: bool = True,
     ) -> torch.Tensor:
         cos_sin = self.rotary_emb.get_cos_sin(position_ids)
-        batch_meta.ensure_attention_masks(paged_pool.block_size)
+        if not use_triton:
+            batch_meta.ensure_attention_masks(paged_pool.block_size)
         hidden_states = self.embed_tokens(input_ids)
         residual: torch.Tensor | None = None
         for layer in self.layers:
@@ -231,6 +236,7 @@ class DecoderModel(nn.Module):
                 cos_sin=cos_sin,
                 residual=residual,
                 use_triton=use_triton,
+                use_flash_decoding=use_flash_decoding,
             )
         assert residual is not None
         if use_triton:
@@ -297,6 +303,7 @@ class DecoderCausalLM(nn.Module):
         paged_pool: PagedKVCachePool,
         batch_meta: PagedBatchMetadata,
         use_triton: bool = False,
+        use_flash_decoding: bool = True,
     ) -> torch.Tensor:
         """Run ragged forward pass and return logits ONLY for sampled token positions."""
         hidden = self.model.forward_paged(
@@ -305,6 +312,7 @@ class DecoderCausalLM(nn.Module):
             paged_pool=paged_pool,
             batch_meta=batch_meta,
             use_triton=use_triton,
+            use_flash_decoding=use_flash_decoding,
         )
         if batch_meta.sample_indices.numel() == 0:
             return hidden.new_empty((0, self.config.vocab_size))

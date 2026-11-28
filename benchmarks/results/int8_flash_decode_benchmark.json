@@ -1,0 +1,84 @@
+{
+  "hardware": "NVIDIA GeForce RTX 4070 Laptop GPU",
+  "torch_version": "2.10.0+cu128",
+  "flash_decoding": [
+    {
+      "batch_size": 1,
+      "ctx_len": 512,
+      "num_splits": 9,
+      "pytorch_fp16_ms": 0.4539,
+      "triton_1stage_fp16_ms": 0.1069,
+      "triton_flashdecode_fp16_ms": 0.0422,
+      "triton_flashdecode_int8_ms": 0.0435,
+      "splitk_vs_1stage_speedup": 2.54,
+      "flashdecode_vs_pytorch_speedup": 10.77
+    },
+    {
+      "batch_size": 1,
+      "ctx_len": 1024,
+      "num_splits": 9,
+      "pytorch_fp16_ms": 0.3848,
+      "triton_1stage_fp16_ms": 0.2034,
+      "triton_flashdecode_fp16_ms": 0.0508,
+      "triton_flashdecode_int8_ms": 0.0879,
+      "splitk_vs_1stage_speedup": 4.01,
+      "flashdecode_vs_pytorch_speedup": 7.58
+    },
+    {
+      "batch_size": 1,
+      "ctx_len": 2048,
+      "num_splits": 9,
+      "pytorch_fp16_ms": 0.682,
+      "triton_1stage_fp16_ms": 0.5401,
+      "triton_flashdecode_fp16_ms": 0.0959,
+      "triton_flashdecode_int8_ms": 0.0836,
+      "splitk_vs_1stage_speedup": 5.63,
+      "flashdecode_vs_pytorch_speedup": 7.11
+    },
+    {
+      "batch_size": 1,
+      "ctx_len": 4096,
+      "num_splits": 9,
+      "pytorch_fp16_ms": 0.7058,
+      "triton_1stage_fp16_ms": 0.7054,
+      "triton_flashdecode_fp16_ms": 0.1649,
+      "triton_flashdecode_int8_ms": 0.1858,
+      "splitk_vs_1stage_speedup": 4.28,
+      "flashdecode_vs_pytorch_speedup": 4.28
+    },
+    {
+      "batch_size": 2,
+      "ctx_len": 2048,
+      "num_splits": 4,
+      "pytorch_fp16_ms": 0.5114,
+      "triton_1stage_fp16_ms": 0.3371,
+      "triton_flashdecode_fp16_ms": 0.0915,
+      "triton_flashdecode_int8_ms": 0.119,
+      "splitk_vs_1stage_speedup": 3.68,
+      "flashdecode_vs_pytorch_speedup": 5.59
+    },
+    {
+      "batch_size": 4,
+      "ctx_len": 2048,
+      "num_splits": 2,
+      "pytorch_fp16_ms": 0.5866,
+      "triton_1stage_fp16_ms": 0.2856,
+      "triton_flashdecode_fp16_ms": 0.279,
+      "triton_flashdecode_int8_ms": 0.2992,
+      "splitk_vs_1stage_speedup": 1.02,
+      "flashdecode_vs_pytorch_speedup": 2.1
+    }
+  ],
+  "int8_kv_summary": {
+    "kv_budget_mb": 256.0,
+    "fp16_bytes_per_token": 12288,
+    "int8_bytes_per_token": 6336,
+    "memory_reduction_pct": 48.44,
+    "fp16_max_concurrent_seqs": 92,
+    "int8_max_concurrent_seqs": 197,
+    "concurrency_multiplier": 2.14,
+    "mean_logit_cosine_similarity": 0.999974,
+    "mean_kl_divergence": 3e-06,
+    "greedy_token_agreement_pct": 100.0
+  }
+}

@@ -13,6 +13,7 @@ This roadmap turns `lite-paged-infer` from a clean core engine into a standout A
 - [x] **WSL2 + Triton Custom Kernels**:
   1. Implemented **Fused Add+RMSNorm** Triton kernel (`src/lite_paged_infer/kernels/triton_rmsnorm.py`) achieving **2.36x–12.71x** latency speedup and up to **184.8 GB/s** effective bandwidth
   2. Implemented **Block-Tiled Online-Softmax PagedAttention** Triton kernel (`src/lite_paged_infer/kernels/triton_paged_attention.py`) achieving **2.57x–17.52x** kernel speedup, cutting temporary KV gather VRAM from **147.6 MB to 0.05 MB**, and reaching **3.40x** end-to-end throughput (`181.3 tok/s` vs `53.3 tok/s` at `conc=8`)
+  3. Implemented **Two-Stage Split-K FlashDecoding** (with exact log-sum-exp reduction, **2.54x–5.63x** speedup over 1-stage Triton at `B=1`) and **Symmetric Per-Token-Per-Head INT8 KV Cache Quantization** with on-the-fly Triton register dequantization (**48.44% KV memory saved**, **2.14x** concurrency, `0.999974` cosine similarity)
 - [ ] **Optional Real Checkpoint Parity**: Download `Qwen/Qwen2.5-0.5B-Instruct` and verify via `benchmarks/bench_parity_hf.py --model-dir <path>`
 
 ## Phase 3: Open-Source Contributions (Active — See `docs/PR_SPRINT_GUIDE.md`)

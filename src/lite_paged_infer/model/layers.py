@@ -237,12 +237,15 @@ class CausalSelfAttention(nn.Module):
         batch_meta: PagedBatchMetadata,
         cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
         use_triton: bool = False,
+        use_flash_decoding: bool = True,
     ) -> torch.Tensor:
         """Varlen ragged attention over non-contiguous physical KV blocks."""
         from lite_paged_infer.kv_cache.cache_pool import paged_attention_varlen
 
         q, k, v = self._project_qkv(hidden_states, position_ids, rotary_emb, cos_sin=cos_sin)
         paged_pool.write_tokens(self.layer_idx, k, v, batch_meta.slot_mapping)
+        k_scales = paged_pool.k_scales[self.layer_idx] if paged_pool.k_scales is not None else None
+        v_scales = paged_pool.v_scales[self.layer_idx] if paged_pool.v_scales is not None else None
         attn_out = paged_attention_varlen(
             q=q,
             k_cache=paged_pool.k_cache[self.layer_idx],
@@ -250,6 +253,9 @@ class CausalSelfAttention(nn.Module):
             batch_meta=batch_meta,
             scale=self.scale,
             use_triton=use_triton,
+            k_scales=k_scales,
+            v_scales=v_scales,
+            use_flash_decoding=use_flash_decoding,
         )
         attn_out = attn_out.reshape(hidden_states.shape[0], self.num_heads * self.head_dim)
         return self.o_proj(attn_out)

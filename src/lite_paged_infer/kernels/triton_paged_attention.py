@@ -13,6 +13,8 @@ if TRITON_AVAILABLE:
         q_ptr,              # [num_seqs, num_q_heads, head_dim]
         k_cache_ptr,        # [num_blocks, block_size, num_kv_heads, head_dim]
         v_cache_ptr,        # [num_blocks, block_size, num_kv_heads, head_dim]
+        k_scales_ptr,       # [num_blocks, block_size, num_kv_heads] (used if USE_INT8_KV)
+        v_scales_ptr,       # [num_blocks, block_size, num_kv_heads] (used if USE_INT8_KV)
         block_tables_ptr,   # [num_seqs, max_num_blocks]
         context_lens_ptr,   # [num_seqs]
         out_ptr,            # [num_seqs, num_q_heads, head_dim]
@@ -27,6 +29,12 @@ if TRITON_AVAILABLE:
         stride_vt,
         stride_vh,
         stride_vd,
+        stride_ksb,
+        stride_kst,
+        stride_ksh,
+        stride_vsb,
+        stride_vst,
+        stride_vsh,
         stride_bt_b,
         stride_bt_m,
         stride_ob,
@@ -37,8 +45,9 @@ if TRITON_AVAILABLE:
         BLOCK_SIZE: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         HEAD_DIM_PAD: tl.constexpr,
+        USE_INT8_KV: tl.constexpr,
     ) -> None:
-        """Online-softmax block-tiled PagedAttention directly reading non-contiguous KV blocks."""
+        """Single-stage online-softmax PagedAttention with optional on-the-fly INT8 dequant."""
         seq_idx = tl.program_id(0)
         q_head_idx = tl.program_id(1)
         kv_head_idx = q_head_idx // NUM_KV_GROUPS
@@ -72,6 +81,16 @@ if TRITON_AVAILABLE:
                 + offs_d[None, :] * stride_kd
             )
             k_blk = tl.load(k_base, mask=kv_mask, other=0.0).to(tl.float32)
+            if USE_INT8_KV:
+                k_sc = tl.load(
+                    k_scales_ptr
+                    + phys_blk * stride_ksb
+                    + offs_blk * stride_kst
+                    + kv_head_idx * stride_ksh,
+                    mask=tok_mask,
+                    other=1.0,
+                ).to(tl.float32)
+                k_blk = k_blk * k_sc[:, None]
 
             qk = tl.sum(q[None, :] * k_blk, axis=1) * scale
             qk = tl.where(tok_mask, qk, -float("inf"))
@@ -90,6 +109,16 @@ if TRITON_AVAILABLE:
                 + offs_d[None, :] * stride_vd
             )
             v_blk = tl.load(v_base, mask=kv_mask, other=0.0).to(tl.float32)
+            if USE_INT8_KV:
+                v_sc = tl.load(
+                    v_scales_ptr
+                    + phys_blk * stride_vsb
+                    + offs_blk * stride_vst
+                    + kv_head_idx * stride_vsh,
+                    mask=tok_mask,
+                    other=1.0,
+                ).to(tl.float32)
+                v_blk = v_blk * v_sc[:, None]
 
             acc = acc * alpha + tl.sum(p[:, None] * v_blk, axis=0)
             m_i = m_new
@@ -99,6 +128,216 @@ if TRITON_AVAILABLE:
         out_base = out_ptr + seq_idx * stride_ob + q_head_idx * stride_oh
         tl.store(out_base + offs_d * stride_od, out, mask=d_mask)
 
+    @triton.jit
+    def _flash_decode_splitk_stage1(
+        q_ptr,              # [num_seqs, num_q_heads, head_dim]
+        k_cache_ptr,        # [num_blocks, block_size, num_kv_heads, head_dim]
+        v_cache_ptr,        # [num_blocks, block_size, num_kv_heads, head_dim]
+        k_scales_ptr,       # [num_blocks, block_size, num_kv_heads]
+        v_scales_ptr,       # [num_blocks, block_size, num_kv_heads]
+        block_tables_ptr,   # [num_seqs, max_num_blocks]
+        context_lens_ptr,   # [num_seqs]
+        mid_out_ptr,        # [num_seqs, num_q_heads, num_splits, head_dim], fp32
+        mid_lse_ptr,        # [num_seqs, num_q_heads, num_splits], fp32
+        stride_qb,
+        stride_qh,
+        stride_qd,
+        stride_kb,
+        stride_kt,
+        stride_kh,
+        stride_kd,
+        stride_vb,
+        stride_vt,
+        stride_vh,
+        stride_vd,
+        stride_ksb,
+        stride_kst,
+        stride_ksh,
+        stride_vsb,
+        stride_vst,
+        stride_vsh,
+        stride_bt_b,
+        stride_bt_m,
+        stride_mob,
+        stride_moh,
+        stride_mos,
+        stride_mod,
+        stride_mlb,
+        stride_mlh,
+        stride_mls,
+        scale,
+        NUM_SPLITS: tl.constexpr,
+        NUM_KV_GROUPS: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        HEAD_DIM_PAD: tl.constexpr,
+        USE_INT8_KV: tl.constexpr,
+    ) -> None:
+        """FlashDecoding Stage 1: compute partial softmax output + LSE for each KV split."""
+        seq_idx = tl.program_id(0)
+        q_head_idx = tl.program_id(1)
+        split_idx = tl.program_id(2)
+        kv_head_idx = q_head_idx // NUM_KV_GROUPS
+
+        ctx_len = tl.load(context_lens_ptr + seq_idx)
+        num_blocks = tl.cdiv(ctx_len, BLOCK_SIZE)
+        blocks_per_split = tl.cdiv(num_blocks, NUM_SPLITS)
+        blk_start = split_idx * blocks_per_split
+        blk_end = tl.minimum(blk_start + blocks_per_split, num_blocks)
+
+        offs_d = tl.arange(0, HEAD_DIM_PAD)
+        d_mask = offs_d < HEAD_DIM
+        mid_out_base = (
+            mid_out_ptr
+            + seq_idx * stride_mob
+            + q_head_idx * stride_moh
+            + split_idx * stride_mos
+        )
+        lse_addr = (
+            mid_lse_ptr
+            + seq_idx * stride_mlb
+            + q_head_idx * stride_mlh
+            + split_idx * stride_mls
+        )
+
+        if blk_start >= blk_end:
+            tl.store(mid_out_base + offs_d * stride_mod, tl.zeros([HEAD_DIM_PAD], dtype=tl.float32), mask=d_mask)
+            tl.store(lse_addr, -float("inf"))
+            return
+
+        offs_blk = tl.arange(0, BLOCK_SIZE)
+        q_base = q_ptr + seq_idx * stride_qb + q_head_idx * stride_qh
+        q = tl.load(q_base + offs_d * stride_qd, mask=d_mask, other=0.0).to(tl.float32)
+
+        m_i = -float("inf")
+        l_i = 0.0
+        acc = tl.zeros([HEAD_DIM_PAD], dtype=tl.float32)
+
+        for blk_idx in range(blk_start, blk_end):
+            phys_blk = tl.load(
+                block_tables_ptr + seq_idx * stride_bt_b + blk_idx * stride_bt_m
+            )
+            tok_pos = blk_idx * BLOCK_SIZE + offs_blk
+            tok_mask = tok_pos < ctx_len
+            kv_mask = tok_mask[:, None] & d_mask[None, :]
+
+            k_base = (
+                k_cache_ptr
+                + phys_blk * stride_kb
+                + offs_blk[:, None] * stride_kt
+                + kv_head_idx * stride_kh
+                + offs_d[None, :] * stride_kd
+            )
+            k_blk = tl.load(k_base, mask=kv_mask, other=0.0).to(tl.float32)
+            if USE_INT8_KV:
+                k_sc = tl.load(
+                    k_scales_ptr
+                    + phys_blk * stride_ksb
+                    + offs_blk * stride_kst
+                    + kv_head_idx * stride_ksh,
+                    mask=tok_mask,
+                    other=1.0,
+                ).to(tl.float32)
+                k_blk = k_blk * k_sc[:, None]
+
+            qk = tl.sum(q[None, :] * k_blk, axis=1) * scale
+            qk = tl.where(tok_mask, qk, -float("inf"))
+
+            m_blk = tl.max(qk, axis=0)
+            m_new = tl.maximum(m_i, m_blk)
+            alpha = tl.exp(m_i - m_new)
+            p = tl.where(tok_mask, tl.exp(qk - m_new), 0.0)
+            l_new = alpha * l_i + tl.sum(p, axis=0)
+
+            v_base = (
+                v_cache_ptr
+                + phys_blk * stride_vb
+                + offs_blk[:, None] * stride_vt
+                + kv_head_idx * stride_vh
+                + offs_d[None, :] * stride_vd
+            )
+            v_blk = tl.load(v_base, mask=kv_mask, other=0.0).to(tl.float32)
+            if USE_INT8_KV:
+                v_sc = tl.load(
+                    v_scales_ptr
+                    + phys_blk * stride_vsb
+                    + offs_blk * stride_vst
+                    + kv_head_idx * stride_vsh,
+                    mask=tok_mask,
+                    other=1.0,
+                ).to(tl.float32)
+                v_blk = v_blk * v_sc[:, None]
+
+            acc = acc * alpha + tl.sum(p[:, None] * v_blk, axis=0)
+            m_i = m_new
+            l_i = l_new
+
+        partial_out = tl.where(l_i > 0.0, acc / l_i, 0.0)
+        partial_lse = tl.where(l_i > 0.0, m_i + tl.log(l_i), -float("inf"))
+        tl.store(mid_out_base + offs_d * stride_mod, partial_out, mask=d_mask)
+        tl.store(lse_addr, partial_lse)
+
+    @triton.jit
+    def _flash_decode_splitk_stage2(
+        mid_out_ptr,    # [num_seqs, num_q_heads, num_splits, head_dim], fp32
+        mid_lse_ptr,    # [num_seqs, num_q_heads, num_splits], fp32
+        out_ptr,        # [num_seqs, num_q_heads, head_dim]
+        stride_mob,
+        stride_moh,
+        stride_mos,
+        stride_mod,
+        stride_mlb,
+        stride_mlh,
+        stride_mls,
+        stride_ob,
+        stride_oh,
+        stride_od,
+        NUM_SPLITS: tl.constexpr,
+        NUM_SPLITS_PAD: tl.constexpr,
+        HEAD_DIM: tl.constexpr,
+        HEAD_DIM_PAD: tl.constexpr,
+    ) -> None:
+        """FlashDecoding Stage 2: exact log-sum-exp reduction across KV partitions."""
+        seq_idx = tl.program_id(0)
+        q_head_idx = tl.program_id(1)
+
+        offs_s = tl.arange(0, NUM_SPLITS_PAD)
+        s_mask = offs_s < NUM_SPLITS
+        offs_d = tl.arange(0, HEAD_DIM_PAD)
+        d_mask = offs_d < HEAD_DIM
+
+        lse_base = mid_lse_ptr + seq_idx * stride_mlb + q_head_idx * stride_mlh
+        lse = tl.load(lse_base + offs_s * stride_mls, mask=s_mask, other=-float("inf"))
+        max_lse = tl.max(lse, axis=0)
+
+        valid_weight = s_mask & (lse > -float("inf"))
+        weights = tl.where(valid_weight, tl.exp(lse - max_lse), 0.0)
+        denom = tl.sum(weights, axis=0)
+
+        mid_base = (
+            mid_out_ptr
+            + seq_idx * stride_mob
+            + q_head_idx * stride_moh
+            + offs_s[:, None] * stride_mos
+            + offs_d[None, :] * stride_mod
+        )
+        partial = tl.load(mid_base, mask=s_mask[:, None] & d_mask[None, :], other=0.0)
+        acc = tl.sum(weights[:, None] * partial, axis=0)
+        out = tl.where(denom > 0.0, acc / denom, 0.0)
+
+        out_base = out_ptr + seq_idx * stride_ob + q_head_idx * stride_oh
+        tl.store(out_base + offs_d * stride_od, out, mask=d_mask)
+
+
+def choose_flash_decode_splits(num_seqs: int, num_q_heads: int, max_num_blocks: int) -> int:
+    """Select Split-K partitions to saturate GPU SMs at low batch size & long context."""
+    total_base_ctas = num_seqs * num_q_heads
+    if total_base_ctas >= 64 or max_num_blocks < 8:
+        return 1
+    target_ctas = 128
+    splits = max(1, min(16, target_ctas // max(1, total_base_ctas), max_num_blocks // 2))
+    return int(splits)
+
 
 def triton_paged_decode_attention(
     q_decode: torch.Tensor,
@@ -107,8 +346,12 @@ def triton_paged_decode_attention(
     decode_block_tables: torch.Tensor,
     decode_context_lens: torch.Tensor,
     scale: float,
+    k_scales: torch.Tensor | None = None,
+    v_scales: torch.Tensor | None = None,
+    use_flash_decoding: bool = True,
+    num_splits: int | None = None,
 ) -> torch.Tensor:
-    """Compute batched decode PagedAttention via Triton without HBM KV gather copies."""
+    """Compute batched decode PagedAttention via Triton (single-stage or Split-K FlashDecoding)."""
     if not TRITON_AVAILABLE:
         raise RuntimeError("Triton is not available in this environment")
     if not q_decode.is_cuda:
@@ -118,21 +361,93 @@ def triton_paged_decode_attention(
     _, block_size, num_kv_heads, _ = k_cache.shape
     if block_size & (block_size - 1) != 0:
         raise ValueError(f"Triton PagedAttention requires power-of-2 block_size, got {block_size}")
+
+    use_int8 = k_scales is not None and v_scales is not None
+    if use_int8 != (k_cache.dtype == torch.int8):
+        raise ValueError("k_scales/v_scales must be provided iff KV cache dtype is int8")
+
     num_kv_groups = num_q_heads // num_kv_heads
     head_dim_pad = triton.next_power_of_2(head_dim)
-
     out = torch.empty_like(q_decode)
     if num_seqs == 0:
         return out
 
-    grid = (num_seqs, num_q_heads)
-    _paged_decode_attention_kernel[grid](
+    # Dummy pointer & strides when FP16 KV (dead-code eliminated by USE_INT8_KV=False)
+    ks_ptr = k_scales if use_int8 else k_cache
+    vs_ptr = v_scales if use_int8 else v_cache
+    assert ks_ptr is not None and vs_ptr is not None
+
+    max_blocks = decode_block_tables.shape[1]
+    if num_splits is None:
+        splits = choose_flash_decode_splits(num_seqs, num_q_heads, max_blocks) if use_flash_decoding else 1
+    else:
+        splits = max(1, int(num_splits))
+
+    if splits <= 1:
+        grid = (num_seqs, num_q_heads)
+        _paged_decode_attention_kernel[grid](
+            q_decode,
+            k_cache,
+            v_cache,
+            ks_ptr,
+            vs_ptr,
+            decode_block_tables,
+            decode_context_lens,
+            out,
+            q_decode.stride(0),
+            q_decode.stride(1),
+            q_decode.stride(2),
+            k_cache.stride(0),
+            k_cache.stride(1),
+            k_cache.stride(2),
+            k_cache.stride(3),
+            v_cache.stride(0),
+            v_cache.stride(1),
+            v_cache.stride(2),
+            v_cache.stride(3),
+            ks_ptr.stride(0),
+            ks_ptr.stride(1),
+            ks_ptr.stride(2),
+            vs_ptr.stride(0),
+            vs_ptr.stride(1),
+            vs_ptr.stride(2),
+            decode_block_tables.stride(0),
+            decode_block_tables.stride(1),
+            out.stride(0),
+            out.stride(1),
+            out.stride(2),
+            scale,
+            NUM_KV_GROUPS=num_kv_groups,
+            BLOCK_SIZE=block_size,
+            HEAD_DIM=head_dim,
+            HEAD_DIM_PAD=head_dim_pad,
+            USE_INT8_KV=use_int8,
+            num_warps=4,
+        )
+        return out
+
+    mid_out = torch.empty(
+        (num_seqs, num_q_heads, splits, head_dim),
+        device=q_decode.device,
+        dtype=torch.float32,
+    )
+    mid_lse = torch.empty(
+        (num_seqs, num_q_heads, splits),
+        device=q_decode.device,
+        dtype=torch.float32,
+    )
+    splits_pad = triton.next_power_of_2(splits)
+
+    _flash_decode_splitk_stage1[(num_seqs, num_q_heads, splits)](
         q_decode,
         k_cache,
         v_cache,
+        ks_ptr,
+        vs_ptr,
         decode_block_tables,
         decode_context_lens,
-        out,
+        mid_out,
+        mid_lse,
         q_decode.stride(0),
         q_decode.stride(1),
         q_decode.stride(2),
@@ -144,14 +459,46 @@ def triton_paged_decode_attention(
         v_cache.stride(1),
         v_cache.stride(2),
         v_cache.stride(3),
+        ks_ptr.stride(0),
+        ks_ptr.stride(1),
+        ks_ptr.stride(2),
+        vs_ptr.stride(0),
+        vs_ptr.stride(1),
+        vs_ptr.stride(2),
         decode_block_tables.stride(0),
         decode_block_tables.stride(1),
+        mid_out.stride(0),
+        mid_out.stride(1),
+        mid_out.stride(2),
+        mid_out.stride(3),
+        mid_lse.stride(0),
+        mid_lse.stride(1),
+        mid_lse.stride(2),
+        scale,
+        NUM_SPLITS=splits,
+        NUM_KV_GROUPS=num_kv_groups,
+        BLOCK_SIZE=block_size,
+        HEAD_DIM=head_dim,
+        HEAD_DIM_PAD=head_dim_pad,
+        USE_INT8_KV=use_int8,
+        num_warps=4,
+    )
+    _flash_decode_splitk_stage2[(num_seqs, num_q_heads)](
+        mid_out,
+        mid_lse,
+        out,
+        mid_out.stride(0),
+        mid_out.stride(1),
+        mid_out.stride(2),
+        mid_out.stride(3),
+        mid_lse.stride(0),
+        mid_lse.stride(1),
+        mid_lse.stride(2),
         out.stride(0),
         out.stride(1),
         out.stride(2),
-        scale,
-        NUM_KV_GROUPS=num_kv_groups,
-        BLOCK_SIZE=block_size,
+        NUM_SPLITS=splits,
+        NUM_SPLITS_PAD=splits_pad,
         HEAD_DIM=head_dim,
         HEAD_DIM_PAD=head_dim_pad,
         num_warps=4,

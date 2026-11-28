@@ -2,9 +2,9 @@
 
 **A lightweight LLM inference engine built from scratch in pure PyTorch**, implementing **PagedAttention KV Cache Management**, **Automatic Prefix Caching (APC)**, and **Iteration-Level Continuous Batching** with **Chunked Prefill** and **Preemption**—evaluated apples-to-apples against a static-batching baseline on an **NVIDIA RTX 4070 Laptop GPU (8 GB)**.
 
-[![Tests](https://img.shields.io/badge/tests-13%2F13%20passing-brightgreen)](#verification--numerical-parity)
+[![Tests](https://img.shields.io/badge/tests-17%2F17%20passing-brightgreen)](#verification--numerical-parity)
 [![HF Parity](https://img.shields.io/badge/HF%20logit%20parity-%3C%205e--7-blue)](#verification--numerical-parity)
-[![Triton Kernels](https://img.shields.io/badge/Triton%203.6-PagedAttention%20%2B%20FusedNorm-purple)](#4-triton-gpu-kernels-wsl2-ubuntu-2204--cuda-128)
+[![Triton Kernels](https://img.shields.io/badge/Triton%203.6-FlashDecoding%20%2B%20INT8%20KV-purple)](#5-split-k-flashdecoding--int8-kv-cache-quantization)
 [![PyTorch](https://img.shields.io/badge/PyTorch-2.6%2B%20CUDA-ee4c2c)](#quick-start)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
@@ -23,6 +23,8 @@
 - **Custom Triton GPU Kernels (`src/lite_paged_infer/kernels/`, WSL2 Linux + CUDA)**:
   - **Fused Residual-Add + RMSNorm (`triton_fused_add_rms_norm`)**: Single-pass SRAM kernel fusing residual addition and normalization across all layer boundaries, eliminating an HBM round-trip (**2.36x–12.71x** faster than PyTorch eager, up to **184.8 GB/s**).
   - **Online-Softmax Block-Tiled PagedAttention (`triton_paged_decode_attention`)**: Reads non-contiguous physical KV blocks directly via `block_tables` without materializing `k_cache[block_tables]` gather copies (**2.57x–17.52x** kernel speedup, reducing temporary HBM workspace from **147.6 MB to 0.05 MB** at `B=32, L=2048` and boosting end-to-end `conc=8` serving throughput by **3.40x**).
+  - **Two-Stage Split-K FlashDecoding (`_flash_decode_splitk_stage1/2`)**: Partitions KV blocks across GPU SMs at low batch size / long context and combines partial outputs via exact log-sum-exp (`lse`) reduction—delivering **2.54x–5.63x** speedup over 1-stage Triton (`B=1, L=512..4096`) and **up to 10.77x** over PyTorch gather.
+  - **Symmetric Per-Token-Per-Head INT8 KV Cache (`kv_quant="int8"`)**: Cuts KV cache memory by **48.44%** (**2.14x** higher concurrency than FP16 Paged, **9.38x** over Static) with **on-the-fly SRAM register dequantization** in Triton and **`0.999974` logit cosine similarity** (`3e-06` KL divergence).
 
 ---
 
@@ -44,13 +46,14 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for detailed data-flow and bloc
 
 ## Verification & Numerical Parity
 
-13 unit, kernel-parity, and end-to-end tests are verified across Windows (`torch 2.6.0+cu124`, 10/10 non-Triton tests pass; Triton tests cleanly skip) and WSL2 Ubuntu-22.04 (`torch 2.10.0+cu128` + `triton 3.6.0`, all 12 CUDA/Triton tests pass):
+17 unit, kernel-parity, quantization, and end-to-end tests are verified across Windows (`torch 2.6.0+cu124`, 12/12 non-Triton tests pass; Triton tests cleanly skip) and WSL2 Ubuntu-22.04 (`torch 2.10.0+cu128` + `triton 3.6.0`, all 16 CUDA/Triton tests pass):
 
 | Check | Scope | Result |
 | --- | --- | --- |
 | `test_hf_qwen2_and_llama_logit_parity` | Full forward logits vs HF `Qwen2ForCausalLM` & `LlamaForCausalLM` | **Max diff `4.768e-07` (Qwen2), `4.172e-07` (Llama)** |
 | `test_parity_cpu_fp32` / `test_parity_cuda_fp16` | Fragmented random physical block tables + mixed prefill/decode + chunked prefill | **Matches dense reference (`atol < 1e-5` fp32, `< 5e-3` fp16)** |
 | `test_triton_kernels` | `triton_rms_norm`, `triton_fused_add_rms_norm`, `triton_paged_decode_attention` (GQA `14/2`, `8/8`, `12/2`; `bs=4,16,32`) & E2E engine parity | **All 3 suites passed (`atol < 5e-3` fp16, exact token match)** |
+| `test_int8_and_flash_decode` | INT8 roundtrip & 48.4% savings, Split-K FlashDecoding (`splits=1,2,4,8,16` on FP16 & INT8), E2E FlashDecoding & INT8 engine parity | **All 4 suites passed (`atol < 5e-3`, exact token parity)** |
 | `test_block_manager` | Block allocation, refcounting, APC sharing, LRU eviction | **Passed** |
 | `test_engines_e2e` | Greedy token-by-token parity (`StaticBatchEngine` == `PagedContinuousEngine` == Dense ref) | **Passed on CPU & CUDA** |
 | `test_preemption_and_recompute_exactness` | Forced OOM block exhaustion (12 blocks vs 18 needed) with preemption & recompute | **Passed (exact token output preserved)** |
@@ -125,6 +128,25 @@ Evaluated in WSL2 (`torch==2.10.0+cu128`, `triton==3.6.0`) on the RTX 4070 Lapto
 | **E2E Engine (`Qwen2.5-0.5B`)** | `conc=8` (skewed) | `53.32 tok/s` (`100.6 ms` TPOT) | **`181.30 tok/s` (`30.9 ms` TPOT)** | **3.40x throughput, -69% TPOT** |
 | **E2E Engine (`Qwen2.5-0.5B`)** | `conc=16` (skewed) | `85.35 tok/s` | **`118.24 tok/s`** | **1.39x throughput** |
 
+### 5. Split-K FlashDecoding & INT8 KV Cache Quantization
+
+Evaluated in WSL2 (`torch==2.10.0+cu128`, `triton==3.6.0`) on low-batch long-context decode (`B=1..4, L=512..4096`) and 256 MB KV capacity/accuracy preservation:
+
+![Split-K FlashDecoding and INT8 KV](benchmarks/results/int8_flash_decode.png)
+
+| Batch & Context | Splits ($K$) | PyTorch Gather | Triton 1-Stage | Triton Split-K FlashDecode | Split-K + INT8 Dequant | Speedup (vs 1-Stage / PyTorch) |
+| --- | --- | --- | --- | --- | --- | --- |
+| `B=1, L=512` | 9 | `0.454 ms` | `0.107 ms` | **`0.042 ms`** | `0.044 ms` | **2.54x / 10.77x** |
+| `B=1, L=1024` | 9 | `0.385 ms` | `0.203 ms` | **`0.051 ms`** | `0.088 ms` | **4.01x / 7.58x** |
+| `B=1, L=2048` | 9 | `0.682 ms` | `0.540 ms` | **`0.096 ms`** | **`0.084 ms`** | **5.63x / 7.11x** |
+| `B=1, L=4096` | 9 | `0.706 ms` | `0.705 ms` | **`0.165 ms`** | `0.186 ms` | **4.28x / 4.28x** |
+| `B=2, L=2048` | 4 | `0.511 ms` | `0.337 ms` | **`0.091 ms`** | `0.119 ms` | **3.68x / 5.59x** |
+
+| KV Storage Mode (`Qwen2.5-0.5B`) | Bytes / Token | Max Concurrency (256 MB) | Logit Cosine Sim | Mean KL Div | Greedy Match (32 steps) |
+| --- | --- | --- | --- | --- | --- |
+| FP16 KV Cache | `12,288` | 92 | Reference | Reference | Reference |
+| **INT8 KV + FP16 Per-Token Scale** | **`6,336 (-48.4%)`** | **197 (2.14x vs FP16)** | **`0.999974`** | **`3e-06`** | **100.0%** |
+
 ---
 
 ## Quick Start
@@ -141,6 +163,7 @@ PYTHONPATH="src;." python benchmarks/bench_memory.py
 PYTHONPATH="src;." python benchmarks/bench_throughput.py
 # Inside WSL2 / Linux with Triton installed:
 PYTHONPATH="src:." python benchmarks/bench_triton_kernels.py
+PYTHONPATH="src:." python benchmarks/bench_int8_and_flash_decode.py
 ```
 
 On Linux / bash, use `PYTHONPATH=src:.` instead of `"src;."`. To verify against a downloaded HuggingFace Llama/Qwen2 checkpoint:

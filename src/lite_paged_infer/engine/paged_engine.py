@@ -44,14 +44,18 @@ class PagedLLMEngine:
         enable_prefix_caching: bool = True,
         enable_chunked_prefill: bool = True,
         kv_dtype: torch.dtype | None = None,
+        kv_quant: str = "none",
         use_triton: bool = False,
+        use_flash_decoding: bool = True,
     ) -> None:
         self.model = model
         self.config = model.config
         first_param = next(model.parameters())
         self.device = first_param.device
         self.dtype = kv_dtype if kv_dtype is not None else first_param.dtype
+        self.kv_quant = kv_quant
         self.use_triton = use_triton
+        self.use_flash_decoding = use_flash_decoding
         if self.use_triton:
             from lite_paged_infer.kernels.triton_rmsnorm import TRITON_AVAILABLE
 
@@ -64,6 +68,7 @@ class PagedLLMEngine:
             block_size=block_size,
             device=self.device,
             dtype=self.dtype,
+            kv_quant=kv_quant,
         )
         self.block_manager = BlockManager(
             num_blocks=num_blocks,
@@ -150,6 +155,7 @@ class PagedLLMEngine:
             paged_pool=self.kv_pool,
             batch_meta=meta,
             use_triton=self.use_triton,
+            use_flash_decoding=self.use_flash_decoding,
         )
         gen = torch.Generator(device=self.device).manual_seed(seed)
         next_tokens = sample_tokens(
@@ -202,8 +208,17 @@ class PagedLLMEngine:
         )
         avg_util = sum(util_samples) / len(util_samples) if util_samples else 0.0
 
+        if self.use_triton and self.kv_quant == "int8":
+            engine_name = "PagedTritonInt8Engine"
+        elif self.use_triton:
+            engine_name = "PagedTritonEngine"
+        elif self.kv_quant == "int8":
+            engine_name = "PagedInt8Engine"
+        else:
+            engine_name = "PagedContinuousEngine"
+
         return aggregate_metrics(
-            engine_name="PagedTritonEngine" if self.use_triton else "PagedContinuousEngine",
+            engine_name=engine_name,
             requests=req_list,
             total_time_s=total_time_s,
             peak_vram_mb=peak_vram_mb,
