@@ -1,0 +1,109 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 430" width="980" height="430">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#059669"/>
+    </marker>
+    <style>
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 16px; font-weight: 700; fill: #0f172a; }
+      .sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 600; fill: #1e293b; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 11px; fill: #334155; }
+      .label { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 11px; fill: #475569; }
+      .badge { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10px; font-weight: 700; fill: #ffffff; }
+    </style>
+  </defs>
+
+  <!-- Clean white background card -->
+  <rect x="0" y="0" width="980" height="430" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
+  <text x="24" y="30" class="title">lite-paged-infer: Continuous Batching + Paged KV Cache + Triton / CUDA Graph Architecture</text>
+  <line x1="20" y1="44" x2="960" y2="44" stroke="#e2e8f0" stroke-width="1"/>
+
+  <!-- Column 1: Scheduler & Memory Manager -->
+  <rect x="24" y="64" width="230" height="106" rx="8" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.5"/>
+  <text x="38" y="86" class="sub">1. ContinuousBatchScheduler</text>
+  <text x="38" y="106" class="mono">- Step-level admission &amp; exit</text>
+  <text x="38" y="123" class="mono">- Chunked Prefill budget</text>
+  <text x="38" y="140" class="mono">- Decode priority &amp; preemption</text>
+  <text x="38" y="157" class="mono">- Ragged [prefill | decode]</text>
+
+  <rect x="24" y="196" width="230" height="134" rx="8" fill="#f8fafc" stroke="#64748b" stroke-width="1.5"/>
+  <text x="38" y="218" class="sub">2. BlockManager &amp; Prefix Cache</text>
+  <text x="38" y="238" class="mono">- Chained block-hash APC</text>
+  <text x="38" y="255" class="mono">- Zero-copy refcounted blocks</text>
+  <text x="38" y="272" class="mono">- Ordered LRU eviction pool</text>
+  <text x="38" y="289" class="mono">- Logical -&gt; Physical block_table</text>
+  <text x="38" y="306" class="mono">- Output: slot_mapping [T]</text>
+
+  <!-- Arrow Scheduler -> Execution -->
+  <path d="M 139 170 L 139 194" stroke="#475569" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+  <path d="M 254 116 L 298 116 L 298 152" stroke="#475569" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+  <path d="M 254 260 L 298 260 L 298 228" stroke="#475569" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+
+  <!-- Column 2: Execution Paths -->
+  <rect x="298" y="64" width="388" height="296" rx="10" fill="#ecfdf5" stroke="#10b981" stroke-width="1.6"/>
+  <text x="314" y="88" class="sub">3. DecoderCausalLM Forward (24 Layers, GQA + SwiGLU + RoPE)</text>
+
+  <!-- RMSNorm box -->
+  <rect x="316" y="102" width="352" height="44" rx="6" fill="#ffffff" stroke="#059669" stroke-width="1.2"/>
+  <rect x="324" y="110" width="84" height="18" rx="4" fill="#059669"/>
+  <text x="331" y="123" class="badge">TRITON KERNEL</text>
+  <text x="418" y="123" class="sub">Fused Residual + RMSNorm</text>
+  <text x="324" y="139" class="mono">Single-pass SRAM fp32 variance + KV write_tokens scatter</text>
+
+  <!-- Split Attention Paths -->
+  <rect x="316" y="158" width="170" height="132" rx="6" fill="#ffffff" stroke="#0284c7" stroke-width="1.3"/>
+  <rect x="324" y="166" width="96" height="18" rx="4" fill="#0284c7"/>
+  <text x="330" y="179" class="badge">PREFILL / CHUNK</text>
+  <text x="324" y="200" class="sub">Triton Paged Prefill</text>
+  <text x="324" y="217" class="mono">- Tensor Core tl.dot</text>
+  <text x="324" y="233" class="mono">- Reads block_table</text>
+  <text x="324" y="249" class="mono">- Shifted causal mask</text>
+  <text x="324" y="265" class="mono">  (prefix_len + q_idx)</text>
+  <text x="324" y="281" class="mono">- Online INT8 dequant</text>
+
+  <rect x="498" y="158" width="170" height="132" rx="6" fill="#ffffff" stroke="#059669" stroke-width="1.3"/>
+  <rect x="506" y="166" width="102" height="18" rx="4" fill="#059669"/>
+  <text x="512" y="179" class="badge">DECODE / GRAPH</text>
+  <text x="506" y="200" class="sub">GQA tl.dot + Split-K</text>
+  <text x="506" y="217" class="mono">- Shares KV across G q</text>
+  <text x="506" y="233" class="mono">- Split-K FlashDecode</text>
+  <text x="506" y="249" class="mono">- Online LSE merge</text>
+  <text x="506" y="265" class="mono">- Bucketed CUDA Graphs</text>
+  <text x="506" y="281" class="mono">  [1,2,4,8,12,16,24,32]</text>
+
+  <!-- Logit & Sampler -->
+  <rect x="316" y="302" width="352" height="44" rx="6" fill="#ffffff" stroke="#64748b" stroke-width="1.2"/>
+  <text x="328" y="321" class="sub">Selective Logits &amp; Sampling (sample_indices only)</text>
+  <text x="328" y="337" class="mono">Greedy (temp=0) or Top-K / Top-P multinomial -&gt; token append / free</text>
+
+  <!-- Column 3: Physical GPU Memory Pool -->
+  <rect x="716" y="64" width="240" height="296" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
+  <text x="730" y="88" class="sub">4. PagedKVCachePool (GPU)</text>
+  <text x="730" y="108" class="mono">[num_blocks+1, B_blk, H_kv, D]</text>
+
+  <rect x="730" y="122" width="212" height="90" rx="6" fill="#ffffff" stroke="#f59e0b" stroke-width="1"/>
+  <text x="740" y="140" class="sub">Dual Precision Backing</text>
+  <text x="740" y="158" class="mono">FP16: ~5.2x less waste vs</text>
+  <text x="740" y="174" class="mono">      contiguous static pool</text>
+  <text x="740" y="190" class="mono">INT8: absmax per-(tok,head)</text>
+  <text x="740" y="204" class="mono">      0.52x KV VRAM footprint</text>
+
+  <rect x="730" y="224" width="212" height="72" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1"/>
+  <text x="740" y="242" class="sub">Scratch Sink Block [N]</text>
+  <text x="740" y="260" class="mono">Isolates padded rows during</text>
+  <text x="740" y="276" class="mono">CUDA Graph bucket replay</text>
+  <text x="740" y="290" class="mono">with zero live-KV taint</text>
+
+  <rect x="730" y="308" width="212" height="40" rx="6" fill="#fef3c7" stroke="#d97706" stroke-width="1"/>
+  <text x="740" y="326" class="mono">Zero-copy HBM writes/reads</text>
+  <text x="740" y="340" class="mono">across 24 decoder layers</text>
+
+  <!-- Bi-directional KV arrows -->
+  <path d="M 668 224 L 714 224" stroke="#059669" stroke-width="1.6" fill="none" marker-end="url(#arrow-green)" marker-start="url(#arrow-green)"/>
+
+  <!-- Footer -->
+  <rect x="24" y="374" width="932" height="40" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
+  <text x="38" y="399" class="label">Validated on Real Qwen2.5-0.5B-Instruct (RTX 4070 Laptop 8 GB) against HF Transformers &amp; vLLM | Pure Python/PyTorch + Custom Triton Kernels</text>
+</svg>

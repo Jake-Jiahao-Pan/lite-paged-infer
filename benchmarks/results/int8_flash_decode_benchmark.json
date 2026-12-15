@@ -6,67 +6,67 @@
       "batch_size": 1,
       "ctx_len": 512,
       "num_splits": 9,
-      "pytorch_fp16_ms": 0.4539,
-      "triton_1stage_fp16_ms": 0.1069,
-      "triton_flashdecode_fp16_ms": 0.0422,
-      "triton_flashdecode_int8_ms": 0.0435,
-      "splitk_vs_1stage_speedup": 2.54,
-      "flashdecode_vs_pytorch_speedup": 10.77
+      "pytorch_fp16_ms": 0.1118,
+      "triton_1stage_fp16_ms": 0.0304,
+      "triton_flashdecode_fp16_ms": 0.0141,
+      "triton_flashdecode_int8_ms": 0.0156,
+      "splitk_vs_1stage_speedup": 2.16,
+      "flashdecode_vs_pytorch_speedup": 7.93
     },
     {
       "batch_size": 1,
       "ctx_len": 1024,
       "num_splits": 9,
-      "pytorch_fp16_ms": 0.3848,
-      "triton_1stage_fp16_ms": 0.2034,
-      "triton_flashdecode_fp16_ms": 0.0508,
-      "triton_flashdecode_int8_ms": 0.0879,
-      "splitk_vs_1stage_speedup": 4.01,
-      "flashdecode_vs_pytorch_speedup": 7.58
+      "pytorch_fp16_ms": 0.1154,
+      "triton_1stage_fp16_ms": 0.0545,
+      "triton_flashdecode_fp16_ms": 0.0179,
+      "triton_flashdecode_int8_ms": 0.0209,
+      "splitk_vs_1stage_speedup": 3.05,
+      "flashdecode_vs_pytorch_speedup": 6.45
     },
     {
       "batch_size": 1,
       "ctx_len": 2048,
       "num_splits": 9,
-      "pytorch_fp16_ms": 0.682,
-      "triton_1stage_fp16_ms": 0.5401,
-      "triton_flashdecode_fp16_ms": 0.0959,
-      "triton_flashdecode_int8_ms": 0.0836,
-      "splitk_vs_1stage_speedup": 5.63,
-      "flashdecode_vs_pytorch_speedup": 7.11
+      "pytorch_fp16_ms": 0.1645,
+      "triton_1stage_fp16_ms": 0.099,
+      "triton_flashdecode_fp16_ms": 0.0235,
+      "triton_flashdecode_int8_ms": 0.0305,
+      "splitk_vs_1stage_speedup": 4.21,
+      "flashdecode_vs_pytorch_speedup": 7.0
     },
     {
       "batch_size": 1,
       "ctx_len": 4096,
       "num_splits": 9,
-      "pytorch_fp16_ms": 0.7058,
-      "triton_1stage_fp16_ms": 0.7054,
-      "triton_flashdecode_fp16_ms": 0.1649,
-      "triton_flashdecode_int8_ms": 0.1858,
-      "splitk_vs_1stage_speedup": 4.28,
-      "flashdecode_vs_pytorch_speedup": 4.28
+      "pytorch_fp16_ms": 0.2301,
+      "triton_1stage_fp16_ms": 0.1914,
+      "triton_flashdecode_fp16_ms": 0.0356,
+      "triton_flashdecode_int8_ms": 0.0489,
+      "splitk_vs_1stage_speedup": 5.38,
+      "flashdecode_vs_pytorch_speedup": 6.47
     },
     {
       "batch_size": 2,
       "ctx_len": 2048,
       "num_splits": 4,
-      "pytorch_fp16_ms": 0.5114,
-      "triton_1stage_fp16_ms": 0.3371,
-      "triton_flashdecode_fp16_ms": 0.0915,
-      "triton_flashdecode_int8_ms": 0.119,
-      "splitk_vs_1stage_speedup": 3.68,
-      "flashdecode_vs_pytorch_speedup": 5.59
+      "pytorch_fp16_ms": 0.2131,
+      "triton_1stage_fp16_ms": 0.1012,
+      "triton_flashdecode_fp16_ms": 0.0373,
+      "triton_flashdecode_int8_ms": 0.053,
+      "splitk_vs_1stage_speedup": 2.71,
+      "flashdecode_vs_pytorch_speedup": 5.71
     },
     {
       "batch_size": 4,
       "ctx_len": 2048,
       "num_splits": 2,
-      "pytorch_fp16_ms": 0.5866,
-      "triton_1stage_fp16_ms": 0.2856,
-      "triton_flashdecode_fp16_ms": 0.279,
-      "triton_flashdecode_int8_ms": 0.2992,
-      "splitk_vs_1stage_speedup": 1.02,
-      "flashdecode_vs_pytorch_speedup": 2.1
+      "pytorch_fp16_ms": 0.3788,
+      "triton_1stage_fp16_ms": 0.1056,
+      "triton_flashdecode_fp16_ms": 0.0638,
+      "triton_flashdecode_int8_ms": 0.0942,
+      "splitk_vs_1stage_speedup": 1.65,
+      "flashdecode_vs_pytorch_speedup": 5.93
     }
   ],
   "int8_kv_summary": {
@@ -77,7 +77,7 @@
     "fp16_max_concurrent_seqs": 92,
     "int8_max_concurrent_seqs": 197,
     "concurrency_multiplier": 2.14,
-    "mean_logit_cosine_similarity": 0.999974,
+    "mean_logit_cosine_similarity": 0.999973,
     "mean_kl_divergence": 3e-06,
     "greedy_token_agreement_pct": 100.0
   }

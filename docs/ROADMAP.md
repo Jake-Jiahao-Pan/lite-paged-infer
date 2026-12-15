@@ -1,25 +1,28 @@
-# 6-Week Engineering & Open-Source PR Roadmap
+# Engineering & Open-Source PR Roadmap
 
-This roadmap turns `lite-paged-infer` from a clean core engine into a standout AI Systems portfolio project for graduate school applications and MLSys/Infra interviews.
+This roadmap tracks the evolution of `lite-paged-infer` from a pure PyTorch paged-KV prototype into a verified, benchmarked ML Systems project.
 
-## Phase 1: Core Engine & GPU Benchmarks (Completed)
-- [x] Pure PyTorch Decoder-only model (`RMSNorm`, `RoPE`, `GQA`, `SwiGLU`) with $< 10^{-5}$ logit parity against HuggingFace `Qwen2ForCausalLM` and `LlamaForCausalLM`
+## Phase 1: Core Engine & PyTorch Baselines (Completed)
+- [x] Pure PyTorch Decoder-only model (`RMSNorm`, `RoPE`, `GQA`, `SwiGLU`) with `0.000` (`cu128`) / `< 5e-7` (`cu124`) logit parity against HuggingFace `Qwen2ForCausalLM` and `LlamaForCausalLM`
 - [x] `BlockAllocator` with reference counting, LRU eviction, and rolling-hash Automatic Prefix Caching
 - [x] `ContinuousBatchScheduler` with mixed prefill+decode batches, chunked prefill, and preemption/recomputation
-- [x] Fair apples-to-apples `StaticBatchLLMEngine` baseline & RTX 4070 benchmark/ablation suite
+- [x] `StaticBatchLLMEngine` baseline & memory/concurrency ablation suite on RTX 4070 Laptop GPU
 
-## Phase 2: Real Checkpoints, CI & Triton GPU Kernels (Completed)
-- [x] **GitHub Actions CI**: Added `.github/workflows/ci.yml` running the unit & parity test suite on every push
-- [x] **WSL2 + Triton Custom Kernels**:
-  1. Implemented **Fused Add+RMSNorm** Triton kernel (`src/lite_paged_infer/kernels/triton_rmsnorm.py`) achieving **2.36x–12.71x** latency speedup and up to **184.8 GB/s** effective bandwidth
-  2. Implemented **Block-Tiled Online-Softmax PagedAttention** Triton kernel (`src/lite_paged_infer/kernels/triton_paged_attention.py`) achieving **2.57x–17.52x** kernel speedup, cutting temporary KV gather VRAM from **147.6 MB to 0.05 MB**, and reaching **3.40x** end-to-end throughput (`181.3 tok/s` vs `53.3 tok/s` at `conc=8`)
-  3. Implemented **Two-Stage Split-K FlashDecoding** (with exact log-sum-exp reduction, **2.54x–5.63x** speedup over 1-stage Triton at `B=1`) and **Symmetric Per-Token-Per-Head INT8 KV Cache Quantization** with on-the-fly Triton register dequantization (**48.44% KV memory saved**, **2.14x** concurrency, `0.999974` cosine similarity)
-- [ ] **Optional Real Checkpoint Parity**: Download `Qwen/Qwen2.5-0.5B-Instruct` and verify via `benchmarks/bench_parity_hf.py --model-dir <path>`
+## Phase 2: Custom Triton Kernels, CUDA Graphs & External Baselines (Completed)
+- [x] **GitHub Actions CI**: Automated `.github/workflows/ci.yml` unit and parity checks on every push
+- [x] **Fused Add+RMSNorm Triton Kernel** (`src/lite_paged_infer/kernels/triton_rmsnorm.py`): Up to **4.26x** latency reduction (`199.8 GB/s` at `T=512`)
+- [x] **Tensor-Core (`tl.dot`) Paged Prefill & GQA Decode + Split-K FlashDecoding** (`src/lite_paged_infer/kernels/triton_paged_attention.py`):
+  - Block-tiled `tl.dot` paged prefill reading `prefill_block_tables` directly (**2.44x–6.95x** speedup over PyTorch gather + SDPA)
+  - GQA-grouped `tl.dot` decode sharing KV loads across query heads (**7.47x–18.13x** speedup over PyTorch gather; `0.188 ms` at `B=32, L=2048` with `0.05 MB` workspace)
+  - Two-stage Split-K FlashDecoding with exact LSE reduction (**2.16x–5.38x** over 1-stage Triton at `B=1, L=512..4096`)
+- [x] **Bucketed CUDA Graph Decode Replay** (`PagedLLMEngine`, scratch sink block + `max_pos_hint`): Cuts decode TPOT P50 to **6.23–14.09 ms** and boosts end-to-end throughput **5.06x** over eager Triton
+- [x] **Real `Qwen2.5-0.5B-Instruct` Verification & External Baselines**:
+  - `0.000e+00` Step-0 logit diff and **100% EN/ZH token-for-token match** vs HF `transformers` (`hf_real_parity.json`)
+  - Real `wikitext-2-raw-v1` INT8 vs FP16 KV evaluation (`+1.34 PPL / +6.20%`, `-48.4%` KV VRAM, step 25–29 greedy branching documented in `real_model_int8_eval.json`)
+  - Isolated 24-request external benchmark: **`772.85 tok/s` (`1.92 s`)** vs HF Batched (`86.18 tok/s`), StaticBatch (`92.80 tok/s`), vLLM Eager (`237.86 tok/s`), and **`vLLM 0.19.0 CUDA Graph` (`831.89 tok/s`, `1.78 s`)**
 
-## Phase 3: Open-Source Contributions (Active — See `docs/PR_SPRINT_GUIDE.md`)
-Use the codebase intuition built in Phases 1–2 to land 1–2 real PRs in mainstream repositories:
-- **Target 1 (`vllm-project/vllm`)**: Look at `good first issue` / `v1` scheduler & prefix-cache test coverage issues (`vllm/v1/core/kv_cache_manager.py`, block pool edge cases, metric logging).
-- **Target 2 (`huggingface/transformers`)**: Look at cache / attention edge-case issues (`DynamicCache`, `StaticCache`, GQA/RoPE validation).
-- **Target 3 (`sgl-project/sglang`)**: RadixAttention / prefix cache edge-case tests or doc/benchmark improvements.
-
-Link merged PRs directly on your GitHub Profile README alongside this repository.
+## Phase 3: Open-Source Contributions & Future Extensions (Active)
+Use the scheduler, KV cache, and Triton kernel experience built in Phases 1–2 to contribute upstream (see [PR_SPRINT_GUIDE.md](PR_SPRINT_GUIDE.md)):
+- **Target 1 (`vllm-project/vllm`)**: `v1/core` KV cache manager edge cases, prefix caching test coverage, and scheduler invariants
+- **Target 2 (`huggingface/transformers`)**: `DynamicCache` / `StaticCache` GQA and RoPE validation fixes
+- **Potential Engine Extensions**: Group-wise asymmetric INT4/INT8 KV quantization for `7B+` models, CUDA Graph support for fixed-shape chunked prefill, and an OpenAI-compatible async HTTP server

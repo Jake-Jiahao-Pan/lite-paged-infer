@@ -9,9 +9,14 @@ from lite_paged_infer.kernels import (
     TRITON_AVAILABLE,
     triton_fused_add_rms_norm,
     triton_paged_decode_attention,
+    triton_paged_prefill_attention,
     triton_rms_norm,
 )
-from lite_paged_infer.kv_cache.cache_pool import _paged_decode_attention
+from lite_paged_infer.kv_cache.cache_pool import (
+    _paged_decode_attention,
+    _paged_prefill_attention,
+    quantize_kv_int8,
+)
 from lite_paged_infer.model.config import ModelConfig
 from lite_paged_infer.model.llama import DecoderCausalLM
 
@@ -102,6 +107,102 @@ class TestTritonKernels(unittest.TestCase):
 
         for r_pt, r_tr in zip(reqs_pt, reqs_triton):
             self.assertEqual(r_pt.output_token_ids, r_tr.output_token_ids)
+
+    def test_triton_paged_prefill_attention_and_prefix_int8(self) -> None:
+        torch.manual_seed(7)
+        num_q_heads, num_kv_heads, block_size, head_dim = 14, 2, 16, 64
+        q_lens = [17, 33, 5, 64]
+        prefix_lens = [0, 16, 23, 0]
+        kv_lens = [q + p for q, p in zip(q_lens, prefix_lens)]
+        starts = []
+        acc = 0
+        for q_len in q_lens:
+            starts.append(acc)
+            acc += q_len
+
+        total_q = sum(q_lens)
+        blocks_per_seq = [(kv + block_size - 1) // block_size for kv in kv_lens]
+        num_blocks = sum(blocks_per_seq) + 8
+        pool = list(range(num_blocks))
+        random.Random(19).shuffle(pool)
+        max_b = max(blocks_per_seq)
+        bt = torch.zeros(len(q_lens), max_b, device="cuda", dtype=torch.long)
+        cursor = 0
+        for s, nb in enumerate(blocks_per_seq):
+            bt[s, :nb] = torch.tensor(pool[cursor : cursor + nb], device="cuda", dtype=torch.long)
+            cursor += nb
+
+        q = torch.randn(total_q, num_q_heads, head_dim, device="cuda", dtype=torch.float16)
+        k_cache = torch.randn(num_blocks, block_size, num_kv_heads, head_dim, device="cuda", dtype=torch.float16)
+        v_cache = torch.randn(num_blocks, block_size, num_kv_heads, head_dim, device="cuda", dtype=torch.float16)
+        scale = 1.0 / (head_dim**0.5)
+
+        q_starts_t = torch.tensor(starts, device="cuda", dtype=torch.long)
+        q_lens_t = torch.tensor(q_lens, device="cuda", dtype=torch.long)
+        kv_lens_t = torch.tensor(kv_lens, device="cuda", dtype=torch.long)
+
+        out_triton = triton_paged_prefill_attention(
+            q, k_cache, v_cache, q_starts_t, q_lens_t, kv_lens_t, bt, max(q_lens), scale
+        )
+        out_ref = _paged_prefill_attention(q, k_cache, v_cache, q_lens, kv_lens, bt, None, scale)
+        self.assertLess((out_triton - out_ref).abs().max().item(), 5e-3)
+
+        k_i8, k_sc = quantize_kv_int8(k_cache, scale_dtype=torch.float16)
+        v_i8, v_sc = quantize_kv_int8(v_cache, scale_dtype=torch.float16)
+        out_triton_i8 = triton_paged_prefill_attention(
+            q, k_i8, v_i8, q_starts_t, q_lens_t, kv_lens_t, bt, max(q_lens), scale, k_scales=k_sc, v_scales=v_sc
+        )
+        out_ref_i8 = _paged_prefill_attention(
+            q, k_i8, v_i8, q_lens, kv_lens, bt, None, scale, k_scales=k_sc, v_scales=v_sc
+        )
+        self.assertLess((out_triton_i8 - out_ref_i8).abs().max().item(), 5e-3)
+
+    def test_e2e_triton_cuda_graph_decode_matches_eager(self) -> None:
+        cfg = ModelConfig(
+            vocab_size=256,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            max_position_embeddings=256,
+        )
+        model = DecoderCausalLM.from_random(cfg, device="cuda", dtype=torch.float16, seed=99)
+        specs = [
+            ("g0", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17], 14),
+            ("g1", [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 30, 31], 22),
+            ("g2", [41, 42, 43, 44, 45], 9),
+            ("g3", [51, 52, 53, 54, 55, 56, 57, 58], 18),
+            ("g4", [61, 62, 63], 12),
+        ]
+
+        reqs_pt = [
+            GenerationRequest(rid, list(p), SamplingParams(max_new_tokens=n, ignore_eos=True))
+            for rid, p, n in specs
+        ]
+        PagedLLMEngine(model, num_blocks=64, block_size=16, use_triton=False).generate(reqs_pt)
+
+        reqs_eager = [
+            GenerationRequest(rid, list(p), SamplingParams(max_new_tokens=n, ignore_eos=True))
+            for rid, p, n in specs
+        ]
+        PagedLLMEngine(
+            model, num_blocks=64, block_size=16, use_triton=True, use_cuda_graph=False
+        ).generate(reqs_eager)
+
+        reqs_graph = [
+            GenerationRequest(rid, list(p), SamplingParams(max_new_tokens=n, ignore_eos=True))
+            for rid, p, n in specs
+        ]
+        eng_graph = PagedLLMEngine(
+            model, num_blocks=64, block_size=16, use_triton=True, use_cuda_graph=True
+        )
+        eng_graph.generate(reqs_graph)
+        self.assertGreaterEqual(len(eng_graph._decode_graphs), 1)
+
+        for r_pt, r_ea, r_cg in zip(reqs_pt, reqs_eager, reqs_graph):
+            self.assertEqual(r_pt.output_token_ids, r_ea.output_token_ids)
+            self.assertEqual(r_ea.output_token_ids, r_cg.output_token_ids)
 
 
 if __name__ == "__main__":

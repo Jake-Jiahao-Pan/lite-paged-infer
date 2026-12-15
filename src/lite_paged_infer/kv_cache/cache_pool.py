@@ -39,6 +39,11 @@ class PagedBatchMetadata:
     decode_context_lens: torch.Tensor   # [num_decode], int64
     decode_invalid_mask: torch.Tensor | None = None  # [num_decode, max_kv_len], bool
     prefill_masks: list[torch.Tensor | None] | None = None
+    prefill_q_starts_t: torch.Tensor | None = None
+    prefill_q_lens_t: torch.Tensor | None = None
+    prefill_kv_lens_t: torch.Tensor | None = None
+    max_prefill_q_len: int = 0
+    max_pos_hint: int | None = None
 
     @property
     def num_prefill(self) -> int:
@@ -47,6 +52,24 @@ class PagedBatchMetadata:
     @property
     def num_decode(self) -> int:
         return int(self.decode_context_lens.numel())
+
+    def ensure_prefill_tensors(self) -> None:
+        """Build step-level GPU prefill shape descriptors once per forward pass."""
+        if self.num_prefill > 0 and self.prefill_q_lens_t is None:
+            device = self.slot_mapping.device
+            starts: list[int] = []
+            acc = 0
+            for q_len in self.prefill_q_lens:
+                starts.append(acc)
+                acc += q_len
+            self.prefill_q_starts_t = torch.tensor(starts, dtype=torch.long, device=device)
+            self.prefill_q_lens_t = torch.tensor(
+                self.prefill_q_lens, dtype=torch.long, device=device
+            )
+            self.prefill_kv_lens_t = torch.tensor(
+                self.prefill_kv_lens, dtype=torch.long, device=device
+            )
+            self.max_prefill_q_len = max(self.prefill_q_lens)
 
     def ensure_attention_masks(self, block_size: int) -> None:
         """Build step-level decode and prefill masks once per forward pass (shared across layers)."""
@@ -80,6 +103,7 @@ class PagedKVCachePool:
         device: torch.device | str = "cuda",
         dtype: torch.dtype = torch.float16,
         kv_quant: str = "none",
+        extra_blocks: int = 0,
     ) -> None:
         assert config.head_dim is not None
         if kv_quant not in ("none", "int8"):
@@ -87,6 +111,8 @@ class PagedKVCachePool:
 
         self.num_layers = config.num_hidden_layers
         self.num_blocks = num_blocks
+        self.extra_blocks = extra_blocks
+        self.scratch_block_id = num_blocks if extra_blocks > 0 else None
         self.block_size = block_size
         self.num_kv_heads = config.num_key_value_heads
         self.head_dim = config.head_dim
@@ -94,8 +120,9 @@ class PagedKVCachePool:
         self.dtype = dtype
         self.kv_quant = kv_quant
 
+        physical_blocks = num_blocks + extra_blocks
         storage_dtype = torch.int8 if kv_quant == "int8" else dtype
-        shape = (num_blocks, block_size, self.num_kv_heads, self.head_dim)
+        shape = (physical_blocks, block_size, self.num_kv_heads, self.head_dim)
         self.k_cache = [
             torch.zeros(shape, device=self.device, dtype=storage_dtype)
             for _ in range(self.num_layers)
@@ -106,7 +133,7 @@ class PagedKVCachePool:
         ]
 
         if kv_quant == "int8":
-            scale_shape = (num_blocks, block_size, self.num_kv_heads)
+            scale_shape = (physical_blocks, block_size, self.num_kv_heads)
             self.k_scales: list[torch.Tensor] | None = [
                 torch.ones(scale_shape, device=self.device, dtype=dtype)
                 for _ in range(self.num_layers)
@@ -340,22 +367,48 @@ def paged_attention_varlen(
     outputs: list[torch.Tensor] = []
 
     if batch_meta.num_prefill > 0:
-        if batch_meta.prefill_masks is None:
-            batch_meta.ensure_attention_masks(k_cache.shape[1])
-        outputs.append(
-            _paged_prefill_attention(
-                q_prefill=q[:total_prefill_tokens],
-                k_cache=k_cache,
-                v_cache=v_cache,
-                prefill_q_lens=batch_meta.prefill_q_lens,
-                prefill_kv_lens=batch_meta.prefill_kv_lens,
-                prefill_block_tables=batch_meta.prefill_block_tables,
-                prefill_masks=batch_meta.prefill_masks,
-                scale=scale,
-                k_scales=k_scales,
-                v_scales=v_scales,
+        block_size = k_cache.shape[1]
+        if use_triton and block_size >= 16 and (block_size & (block_size - 1) == 0):
+            from lite_paged_infer.kernels.triton_paged_attention import (
+                triton_paged_prefill_attention,
             )
-        )
+
+            batch_meta.ensure_prefill_tensors()
+            assert batch_meta.prefill_q_starts_t is not None
+            assert batch_meta.prefill_q_lens_t is not None
+            assert batch_meta.prefill_kv_lens_t is not None
+            outputs.append(
+                triton_paged_prefill_attention(
+                    q_prefill=q[:total_prefill_tokens],
+                    k_cache=k_cache,
+                    v_cache=v_cache,
+                    prefill_q_starts=batch_meta.prefill_q_starts_t,
+                    prefill_q_lens=batch_meta.prefill_q_lens_t,
+                    prefill_kv_lens=batch_meta.prefill_kv_lens_t,
+                    prefill_block_tables=batch_meta.prefill_block_tables,
+                    max_q_len=batch_meta.max_prefill_q_len,
+                    scale=scale,
+                    k_scales=k_scales,
+                    v_scales=v_scales,
+                )
+            )
+        else:
+            if batch_meta.prefill_masks is None:
+                batch_meta.ensure_attention_masks(block_size)
+            outputs.append(
+                _paged_prefill_attention(
+                    q_prefill=q[:total_prefill_tokens],
+                    k_cache=k_cache,
+                    v_cache=v_cache,
+                    prefill_q_lens=batch_meta.prefill_q_lens,
+                    prefill_kv_lens=batch_meta.prefill_kv_lens,
+                    prefill_block_tables=batch_meta.prefill_block_tables,
+                    prefill_masks=batch_meta.prefill_masks,
+                    scale=scale,
+                    k_scales=k_scales,
+                    v_scales=v_scales,
+                )
+            )
 
     if batch_meta.num_decode > 0:
         if use_triton:

@@ -1,0 +1,48 @@
+{
+  "model": "Qwen2.5-0.5B-Instruct",
+  "hardware": "NVIDIA GeForce RTX 4070 Laptop GPU",
+  "use_triton": true,
+  "dataset": "wikitext-2-raw-v1 (test)",
+  "perplexity_eval": {
+    "fp16_kv": {
+      "num_sequences": 8,
+      "evaluated_tokens": 1792,
+      "mean_nll": 3.07349,
+      "perplexity": 21.6172,
+      "kv_pool_mb_per_seq": 3.75
+    },
+    "int8_kv": {
+      "num_sequences": 8,
+      "evaluated_tokens": 1792,
+      "mean_nll": 3.13363,
+      "perplexity": 22.9571,
+      "kv_pool_mb_per_seq": 1.9336
+    },
+    "ppl_delta": 1.3399,
+    "ppl_relative_change_pct": 6.198,
+    "mean_logit_cosine_similarity": 0.99476,
+    "mean_kl_divergence": 0.051111
+  },
+  "generation_100_steps": [
+    {
+      "prompt": "Explain how virtual memory paging in operating systems inspired PagedAttention for LLM inference:",
+      "steps": 100,
+      "exact_token_matches": 53,
+      "first_divergent_step": 29,
+      "fp16_kv_pool_mb": 12.19,
+      "int8_kv_pool_mb": 6.28,
+      "fp16_text": "Virtual memory paging in operating systems inspired PagedAttention for LLM inference by leveraging the principles of memory management and paging to optimize the memory access patterns of large language models (LLMs). Here's a detailed explanation:\n\n1. **Memory Management in Operating Systems**:\n   - In operating systems, memory management involves managing the allocation, deallocation, and access to memory. This is crucial for managing the size of the virtual memory space and ensuring that the LLM can access the necessary data efficiently.\n  ",
+      "int8_text": "Virtual memory paging in operating systems inspired PagedAttention for LLM inference by leveraging the principles of memory management and paging to optimize the memory access patterns and improve the efficiency of LLM inference. Here's a detailed explanation:\n\n1. **Memory Management and Paging**:\n   - In operating systems, memory management involves managing the allocation, deallocation, and access to memory. Paging is a technique used to manage memory in a computer system. It involves dividing the memory into pages, where each page is associated"
+    },
+    {
+      "prompt": "请详细解释在大模型自回归解码阶段，为什么使用 INT8 对称量化能够提升并发数量：",
+      "steps": 100,
+      "exact_token_matches": 25,
+      "first_divergent_step": 25,
+      "fp16_kv_pool_mb": 12.19,
+      "int8_kv_pool_mb": 6.28,
+      "fp16_text": "在大模型自回归解码阶段，使用 INT8 对称量化能够提升并发数量，主要是因为对称量化在处理大规模数据集时，能够显著提高解码速度和效率。以下是一些具体的原因：\n\n1. **减少内存使用**：INT8 对称量化是一种对称量化，它将数据编码为8位的整数，而不是传统的16位或32位的整数。这种编码方式使得数据在内存中占用的字",
+      "int8_text": "在大模型自回归解码阶段，使用 INT8 对称量化能够提升并发数量，主要是因为对称量化能够显著提高模型的并行处理能力。以下是一些具体的原因：\n\n1. **并行处理能力**：INT8 对称量化是一种优化技术，它通过将数据分割成更小的块，然后对每个块进行量化处理，从而提高并行处理能力。在自回归解码过程中，每个时间步的输入数据需要被"
+    }
+  ]
+}

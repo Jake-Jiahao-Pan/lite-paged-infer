@@ -9,7 +9,7 @@ import torch
 
 from lite_paged_infer.engine.paged_engine import PagedLLMEngine
 from lite_paged_infer.engine.request import GenerationRequest, SamplingParams
-from lite_paged_infer.kv_cache.cache_pool import _paged_decode_attention
+from lite_paged_infer.kv_cache.cache_pool import _paged_decode_attention, _paged_prefill_attention
 from lite_paged_infer.model.config import ModelConfig
 from lite_paged_infer.model.llama import DecoderCausalLM
 
@@ -148,7 +148,75 @@ def benchmark_paged_decode_kernel() -> list[dict]:
         results.append(rec)
         print(
             f"[PagedDecode B={batch_size:>2} L={ctx_len:>4}] PyTorch={rec['pytorch_ms']:.3f}ms ({rec['pytorch_workspace_mb']:.1f}MB temp) "
-            f"| Triton={rec['triton_ms']:.3f}ms ({rec['triton_workspace_mb']:.2f}MB temp) -> {rec['speedup']:.2f}x",
+            f"| Triton GQA-Dot={rec['triton_ms']:.3f}ms ({rec['triton_workspace_mb']:.2f}MB temp) -> {rec['speedup']:.2f}x",
+            flush=True,
+        )
+    return results
+
+
+def benchmark_paged_prefill_kernel() -> list[dict]:
+    import triton
+    from lite_paged_infer.kernels.triton_paged_attention import triton_paged_prefill_attention
+
+    num_q_heads, num_kv_heads, head_dim, block_size = 14, 2, 64, 16
+    scale = 1.0 / (head_dim**0.5)
+    configs = [
+        (4, 128, 0),
+        (8, 256, 64),
+        (16, 256, 128),
+        (16, 512, 128),
+    ]
+    results: list[dict] = []
+    for batch_size, q_len, prefix_len in configs:
+        kv_len = q_len + prefix_len
+        blocks_per_seq = (kv_len + block_size - 1) // block_size
+        num_blocks = batch_size * blocks_per_seq + 32
+
+        q_prefill = torch.randn(batch_size * q_len, num_q_heads, head_dim, device="cuda", dtype=torch.float16)
+        k_cache = torch.randn(num_blocks, block_size, num_kv_heads, head_dim, device="cuda", dtype=torch.float16)
+        v_cache = torch.randn(num_blocks, block_size, num_kv_heads, head_dim, device="cuda", dtype=torch.float16)
+
+        pool = list(range(num_blocks))
+        random.Random(11).shuffle(pool)
+        bt = torch.tensor(
+            [pool[i * blocks_per_seq : (i + 1) * blocks_per_seq] for i in range(batch_size)],
+            device="cuda",
+            dtype=torch.long,
+        )
+        q_lens = [q_len] * batch_size
+        kv_lens = [kv_len] * batch_size
+        q_starts_t = torch.arange(0, batch_size * q_len, q_len, device="cuda", dtype=torch.long)
+        q_lens_t = torch.full((batch_size,), q_len, device="cuda", dtype=torch.long)
+        kv_lens_t = torch.full((batch_size,), kv_len, device="cuda", dtype=torch.long)
+
+        ms_pt = float(
+            triton.testing.do_bench(
+                lambda: _paged_prefill_attention(q_prefill, k_cache, v_cache, q_lens, kv_lens, bt, None, scale),
+                warmup=25,
+                rep=100,
+            )
+        )
+        ms_tr = float(
+            triton.testing.do_bench(
+                lambda: triton_paged_prefill_attention(
+                    q_prefill, k_cache, v_cache, q_starts_t, q_lens_t, kv_lens_t, bt, q_len, scale
+                ),
+                warmup=25,
+                rep=100,
+            )
+        )
+        rec = {
+            "batch_size": batch_size,
+            "q_len": q_len,
+            "prefix_len": prefix_len,
+            "pytorch_ms": round(ms_pt, 4),
+            "triton_ms": round(ms_tr, 4),
+            "speedup": round(ms_pt / ms_tr, 2),
+        }
+        results.append(rec)
+        print(
+            f"[PagedPrefill B={batch_size:>2} Q={q_len:>3} Pfx={prefix_len:>3}] PyTorch={rec['pytorch_ms']:.3f}ms "
+            f"| Triton tl.dot={rec['triton_ms']:.3f}ms -> {rec['speedup']:.2f}x",
             flush=True,
         )
     return results
@@ -158,16 +226,43 @@ def benchmark_e2e_engine_triton() -> list[dict]:
     cfg = ModelConfig.qwen2_5_0_5b()
     model = DecoderCausalLM.from_random(cfg, device="cuda", dtype=torch.float16, seed=42)
 
-    # Warmup both backends
-    for use_t in (False, True):
+    modes = [
+        ("PyTorch", False, False),
+        ("TritonEager", True, False),
+        ("TritonGraph", True, True),
+    ]
+    # Warmup all backends
+    for _, use_t, use_g in modes:
         w_req = [GenerationRequest("w", [10, 11, 12, 13], SamplingParams(max_new_tokens=4, ignore_eos=True))]
-        PagedLLMEngine(model, num_blocks=32, block_size=16, max_num_seqs=2, use_triton=use_t).generate(w_req)
+        PagedLLMEngine(
+            model, num_blocks=32, block_size=16, max_num_seqs=2, use_triton=use_t, use_cuda_graph=use_g
+        ).generate(w_req)
 
     results: list[dict] = []
     for conc in (4, 8, 16):
         base = _build_skewed_eval_requests(cfg.vocab_size, num_requests=16)
         num_blocks = max(64, (conc * 512) // 16)
-        for use_t in (False, True):
+        for label, use_t, use_g in modes:
+            eng = PagedLLMEngine(
+                model,
+                num_blocks=num_blocks,
+                block_size=16,
+                max_num_seqs=conc,
+                max_num_batched_tokens=2048,
+                enable_prefix_caching=False,
+                enable_chunked_prefill=True,
+                kv_dtype=torch.float16,
+                use_triton=use_t,
+                use_cuda_graph=use_g,
+            )
+            if use_g:
+                # Warm up graph capture cleanly before timing serving run
+                warm = [
+                    GenerationRequest(f"warm_{i}", [10, 11, 12, 13], SamplingParams(max_new_tokens=3, ignore_eos=True))
+                    for i in range(conc)
+                ]
+                eng.generate(warm)
+
             reqs = [
                 GenerationRequest(
                     r.request_id,
@@ -180,21 +275,10 @@ def benchmark_e2e_engine_triton() -> list[dict]:
                 )
                 for r in base
             ]
-            eng = PagedLLMEngine(
-                model,
-                num_blocks=num_blocks,
-                block_size=16,
-                max_num_seqs=conc,
-                max_num_batched_tokens=2048,
-                enable_prefix_caching=False,
-                enable_chunked_prefill=True,
-                kv_dtype=torch.float16,
-                use_triton=use_t,
-            )
             m = eng.generate(reqs)
             rec = {
                 "concurrency": conc,
-                "backend": "Triton" if use_t else "PyTorch",
+                "backend": label,
                 "output_throughput_tok_s": round(m.output_throughput_tok_s, 2),
                 "tpot_p50_ms": round(m.tpot_p50_ms, 2),
                 "ttft_p50_ms": round(m.ttft_p50_ms, 2),
@@ -202,7 +286,7 @@ def benchmark_e2e_engine_triton() -> list[dict]:
             }
             results.append(rec)
             print(
-                f"[E2E conc={conc:>2} {rec['backend']:<7}] out_tps={rec['output_throughput_tok_s']:>6.1f} "
+                f"[E2E conc={conc:>2} {label:<11}] out_tps={rec['output_throughput_tok_s']:>6.1f} "
                 f"| TPOT_p50={rec['tpot_p50_ms']:>5.1f}ms | VRAM={rec['peak_vram_mb']:.1f}MB",
                 flush=True,
             )
@@ -217,33 +301,58 @@ def plot_triton_results(payload: dict, out_path: Path) -> None:
     import matplotlib.pyplot as plt
 
     plt.style.use("seaborn-v0_8-whitegrid")
-    fig, axes = plt.subplots(1, 3, figsize=(16.0, 4.8), dpi=180)
+    fig, axes = plt.subplots(2, 2, figsize=(13.5, 9.2), dpi=180)
+    w = 0.36
 
     # Panel 1: Fused Add+RMSNorm Latency
     rms = payload["fused_rmsnorm"]
     x1 = list(range(len(rms)))
-    w = 0.36
-    axes[0].bar([i - w / 2 for i in x1], [r["pytorch_us"] for r in rms], width=w, color="#d95f02", label="PyTorch Eager")
-    axes[0].bar([i + w / 2 for i in x1], [r["triton_us"] for r in rms], width=w, color="#1b9e77", label="Triton Fused Add+Norm")
-    axes[0].set_xticks(x1)
-    axes[0].set_xticklabels([str(r["num_tokens"]) for r in rms])
-    axes[0].set_xlabel("Batch Tokens (hidden=1536)")
-    axes[0].set_ylabel("Kernel Latency (us)")
-    axes[0].set_title("Fused Add+RMSNorm Latency")
-    axes[0].legend(fontsize=8.5)
+    axes[0, 0].bar([i - w / 2 for i in x1], [r["pytorch_us"] for r in rms], width=w, color="#d95f02", label="PyTorch Eager")
+    axes[0, 0].bar([i + w / 2 for i in x1], [r["triton_us"] for r in rms], width=w, color="#1b9e77", label="Triton Fused Add+Norm")
+    axes[0, 0].set_xticks(x1)
+    axes[0, 0].set_xticklabels([str(r["num_tokens"]) for r in rms])
+    axes[0, 0].set_xlabel("Batch Tokens (hidden=1536)")
+    axes[0, 0].set_ylabel("Kernel Latency (us)")
+    axes[0, 0].set_title("Fused Add+RMSNorm Kernel")
+    axes[0, 0].legend(fontsize=8.5)
 
-    # Panel 2: PagedAttention Decode Kernel Latency & Workspace Saved
+    # Panel 2: Paged Prefill Kernel (Triton tl.dot vs PyTorch gather+SDPA)
+    pref = payload.get("paged_prefill_kernel", [])
+    x_p = list(range(len(pref)))
+    axes[0, 1].bar([i - w / 2 for i in x_p], [r["pytorch_ms"] for r in pref], width=w, color="#d95f02", label="PyTorch Gather + SDPA")
+    bars_p = axes[0, 1].bar([i + w / 2 for i in x_p], [r["triton_ms"] for r in pref], width=w, color="#1b9e77", label="Triton Paged Prefill (tl.dot)")
+    axes[0, 1].set_xticks(x_p)
+    axes[0, 1].set_xticklabels([f"B{r['batch_size']}\nQ{r['q_len']}+P{r['prefix_len']}" for r in pref], fontsize=8.5)
+    axes[0, 1].set_xlabel("Prefill (Batch, Query Len + Cached Prefix)")
+    axes[0, 1].set_ylabel("Kernel Latency (ms)")
+    axes[0, 1].set_title("Paged Prefill Kernel (Tensor Core tl.dot)")
+    if pref:
+        top_p = max(r["pytorch_ms"] for r in pref)
+        for bar, r in zip(bars_p, pref):
+            axes[0, 1].text(
+                bar.get_x() + bar.get_width() / 2.0,
+                bar.get_height() + top_p * 0.02,
+                f"{r['speedup']:.2f}x",
+                ha="center",
+                va="bottom",
+                fontsize=8.5,
+                fontweight="bold",
+                color="#1b9e77",
+            )
+    axes[0, 1].legend(fontsize=8.5)
+
+    # Panel 3: PagedAttention Decode Kernel (GQA tl.dot + Split-K)
     pa = payload["paged_decode_kernel"]
     x2 = list(range(len(pa)))
-    axes[1].bar([i - w / 2 for i in x2], [r["pytorch_ms"] for r in pa], width=w, color="#d95f02", label="PyTorch Gather")
-    bars_t = axes[1].bar([i + w / 2 for i in x2], [r["triton_ms"] for r in pa], width=w, color="#1b9e77", label="Triton Online-Softmax")
-    axes[1].set_xticks(x2)
-    axes[1].set_xticklabels([f"B{r['batch_size']}\nL{r['ctx_len']}" for r in pa], fontsize=8.5)
-    axes[1].set_xlabel("Decode (Batch Size, Context Len)")
-    axes[1].set_ylabel("Kernel Latency (ms)")
-    axes[1].set_title("PagedAttention Decode Kernel")
+    axes[1, 0].bar([i - w / 2 for i in x2], [r["pytorch_ms"] for r in pa], width=w, color="#d95f02", label="PyTorch Gather")
+    bars_t = axes[1, 0].bar([i + w / 2 for i in x2], [r["triton_ms"] for r in pa], width=w, color="#1b9e77", label="Triton GQA tl.dot + Split-K")
+    axes[1, 0].set_xticks(x2)
+    axes[1, 0].set_xticklabels([f"B{r['batch_size']}\nL{r['ctx_len']}" for r in pa], fontsize=8.5)
+    axes[1, 0].set_xlabel("Decode (Batch Size, Context Len)")
+    axes[1, 0].set_ylabel("Kernel Latency (ms)")
+    axes[1, 0].set_title("PagedAttention Decode Kernel")
     for bar, r in zip(bars_t, pa):
-        axes[1].text(
+        axes[1, 0].text(
             bar.get_x() + bar.get_width() / 2.0,
             bar.get_height() + max(x["pytorch_ms"] for x in pa) * 0.02,
             f"{r['speedup']:.1f}x",
@@ -253,21 +362,24 @@ def plot_triton_results(payload: dict, out_path: Path) -> None:
             fontweight="bold",
             color="#1b9e77",
         )
-    axes[1].legend(fontsize=8.5)
+    axes[1, 0].legend(fontsize=8.5)
 
-    # Panel 3: E2E Engine Output Throughput (PyTorch vs Triton)
+    # Panel 4: E2E Engine Output Throughput (PyTorch vs Triton Eager vs Triton + CUDA Graph)
     e2e = payload["e2e_engine"]
     pt_rows = [r for r in e2e if r["backend"] == "PyTorch"]
-    tr_rows = [r for r in e2e if r["backend"] == "Triton"]
+    te_rows = [r for r in e2e if r["backend"] == "TritonEager"]
+    tg_rows = [r for r in e2e if r["backend"] == "TritonGraph"]
     x3 = list(range(len(pt_rows)))
-    axes[2].bar([i - w / 2 for i in x3], [r["output_throughput_tok_s"] for r in pt_rows], width=w, color="#7570b3", label="Paged PyTorch")
-    axes[2].bar([i + w / 2 for i in x3], [r["output_throughput_tok_s"] for r in tr_rows], width=w, color="#e7298a", label="Paged + Triton Kernels")
-    axes[2].set_xticks(x3)
-    axes[2].set_xticklabels([f"conc={r['concurrency']}" for r in pt_rows])
-    axes[2].set_xlabel("Max Concurrent Sequences")
-    axes[2].set_ylabel("Output Throughput (tokens/s)")
-    axes[2].set_title("E2E Qwen2.5-0.5B Serving Throughput")
-    axes[2].legend(fontsize=8.5)
+    w3 = 0.26
+    axes[1, 1].bar([i - w3 for i in x3], [r["output_throughput_tok_s"] for r in pt_rows], width=w3, color="#7570b3", label="Paged PyTorch")
+    axes[1, 1].bar(x3, [r["output_throughput_tok_s"] for r in te_rows], width=w3, color="#e7298a", label="Paged + Triton Eager")
+    axes[1, 1].bar([i + w3 for i in x3], [r["output_throughput_tok_s"] for r in tg_rows], width=w3, color="#1b9e77", label="Paged + Triton + CUDA Graph")
+    axes[1, 1].set_xticks(x3)
+    axes[1, 1].set_xticklabels([f"conc={r['concurrency']}" for r in pt_rows])
+    axes[1, 1].set_xlabel("Max Concurrent Sequences (Qwen2.5-0.5B)")
+    axes[1, 1].set_ylabel("Output Throughput (tokens/s)")
+    axes[1, 1].set_title("E2E Serving Throughput: Triton + CUDA Graph")
+    axes[1, 1].legend(fontsize=8.5)
 
     fig.tight_layout()
     out_path.parent.mkdir(parents=True, exist_ok=True)
@@ -290,6 +402,7 @@ def main() -> None:
             "hardware": torch.cuda.get_device_name(0),
             "torch_version": torch.__version__,
             "fused_rmsnorm": benchmark_fused_rmsnorm(hidden_size=1536),
+            "paged_prefill_kernel": benchmark_paged_prefill_kernel(),
             "paged_decode_kernel": benchmark_paged_decode_kernel(),
             "e2e_engine": benchmark_e2e_engine_triton(),
         }

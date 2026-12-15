@@ -1,0 +1,86 @@
+{
+  "model": "Qwen2.5-0.5B-Instruct",
+  "dtype": "float16",
+  "hardware": "NVIDIA GeForce RTX 4070 Laptop GPU",
+  "max_num_seqs": 16,
+  "num_requests": 24,
+  "results": [
+    {
+      "backend": "HF Transformers (batched)",
+      "e2e_time_s": 17.1975,
+      "output_throughput_tok_s": 86.18,
+      "total_throughput_tok_s": 204.8,
+      "tpot_p50_ms": null,
+      "ttft_p50_ms": null,
+      "peak_vram_mb": 1112.95,
+      "total_prompt_tokens": 2040,
+      "total_output_tokens": 1482
+    },
+    {
+      "backend": "StaticBatch (ours)",
+      "e2e_time_s": 15.9692,
+      "output_throughput_tok_s": 92.8,
+      "total_throughput_tok_s": 220.55,
+      "tpot_p50_ms": 44.98,
+      "ttft_p50_ms": 155.64,
+      "peak_vram_mb": 1183.19,
+      "total_prompt_tokens": 2040,
+      "total_output_tokens": 1482
+    },
+    {
+      "backend": "Paged PyTorch (ours)",
+      "e2e_time_s": 8.9619,
+      "output_throughput_tok_s": 165.37,
+      "total_throughput_tok_s": 393.0,
+      "tpot_p50_ms": 45.47,
+      "ttft_p50_ms": 159.64,
+      "peak_vram_mb": 1123.95,
+      "total_prompt_tokens": 2040,
+      "total_output_tokens": 1482
+    },
+    {
+      "backend": "Paged Triton Eager (ours)",
+      "e2e_time_s": 9.709,
+      "output_throughput_tok_s": 152.64,
+      "total_throughput_tok_s": 362.76,
+      "tpot_p50_ms": 42.68,
+      "ttft_p50_ms": 56.34,
+      "peak_vram_mb": 1123.85,
+      "total_prompt_tokens": 2040,
+      "total_output_tokens": 1482
+    },
+    {
+      "backend": "Paged Triton + CUDAGraph (ours)",
+      "e2e_time_s": 1.9176,
+      "output_throughput_tok_s": 772.85,
+      "total_throughput_tok_s": 1836.69,
+      "tpot_p50_ms": 14.09,
+      "ttft_p50_ms": 56.7,
+      "peak_vram_mb": 1178.07,
+      "total_prompt_tokens": 2040,
+      "total_output_tokens": 1482
+    },
+    {
+      "backend": "vLLM (Eager)",
+      "e2e_time_s": 6.2306,
+      "output_throughput_tok_s": 237.86,
+      "total_throughput_tok_s": 565.27,
+      "tpot_p50_ms": null,
+      "ttft_p50_ms": null,
+      "peak_vram_mb": null,
+      "total_prompt_tokens": 2040,
+      "total_output_tokens": 1482
+    },
+    {
+      "backend": "vLLM (CUDA Graph)",
+      "e2e_time_s": 1.7815,
+      "output_throughput_tok_s": 831.89,
+      "total_throughput_tok_s": 1977.0,
+      "tpot_p50_ms": null,
+      "ttft_p50_ms": null,
+      "peak_vram_mb": null,
+      "total_prompt_tokens": 2040,
+      "total_output_tokens": 1482
+    }
+  ]
+}

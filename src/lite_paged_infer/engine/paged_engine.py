@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
+import math
 import time
 from typing import Iterable
 
@@ -31,6 +33,20 @@ def _pad_block_tables(
     return torch.tensor(padded, dtype=torch.long, device=device)
 
 
+@dataclass
+class _DecodeGraphEntry:
+    bucket_size: int
+    graph: torch.cuda.CUDAGraph
+    input_ids: torch.Tensor
+    position_ids: torch.Tensor
+    slot_mapping: torch.Tensor
+    decode_block_tables: torch.Tensor
+    decode_context_lens: torch.Tensor
+    sample_indices: torch.Tensor
+    batch_meta: PagedBatchMetadata
+    output_logits: torch.Tensor
+
+
 class PagedLLMEngine:
     """Continuous-batching LLM inference engine backed by Paged KV Cache & Prefix Caching."""
 
@@ -47,15 +63,19 @@ class PagedLLMEngine:
         kv_quant: str = "none",
         use_triton: bool = False,
         use_flash_decoding: bool = True,
+        use_cuda_graph: bool = True,
     ) -> None:
         self.model = model
         self.config = model.config
         first_param = next(model.parameters())
         self.device = first_param.device
         self.dtype = kv_dtype if kv_dtype is not None else first_param.dtype
+        self.num_blocks = num_blocks
+        self.block_size = block_size
         self.kv_quant = kv_quant
         self.use_triton = use_triton
         self.use_flash_decoding = use_flash_decoding
+        self.use_cuda_graph = bool(use_cuda_graph and use_triton and self.device.type == "cuda")
         if self.use_triton:
             from lite_paged_infer.kernels.triton_rmsnorm import TRITON_AVAILABLE
 
@@ -69,6 +89,7 @@ class PagedLLMEngine:
             device=self.device,
             dtype=self.dtype,
             kv_quant=kv_quant,
+            extra_blocks=1 if self.use_cuda_graph else 0,
         )
         self.block_manager = BlockManager(
             num_blocks=num_blocks,
@@ -83,6 +104,27 @@ class PagedLLMEngine:
             ),
             block_manager=self.block_manager,
         )
+
+        self._decode_graphs: dict[int, _DecodeGraphEntry] = {}
+        self._cuda_graph_pool = torch.cuda.graph_pool_handle() if self.use_cuda_graph else None
+        if self.use_cuda_graph:
+            base_buckets = [1, 2, 4, 8, 12, 16, 24, 32, 48, 64]
+            self._graph_buckets = sorted({b for b in base_buckets if b < max_num_seqs} | {max_num_seqs})
+            self._graph_max_blocks = min(
+                num_blocks, math.ceil(self.config.max_position_embeddings / block_size)
+            )
+            self._graph_rotary_limit = max(
+                1, min(self.config.max_position_embeddings, num_blocks * block_size)
+            )
+            assert self.kv_pool.scratch_block_id is not None
+            self._scratch_block_id = self.kv_pool.scratch_block_id
+            self._scratch_slot = self._scratch_block_id * block_size
+        else:
+            self._graph_buckets = []
+            self._graph_max_blocks = 0
+            self._graph_rotary_limit = 0
+            self._scratch_block_id = 0
+            self._scratch_slot = 0
 
     def _build_batch(
         self, prefill_chunks: list[ScheduledChunk], decode_chunks: list[ScheduledChunk]
@@ -125,6 +167,7 @@ class PagedLLMEngine:
                 decode_tables.append(list(block_ids))
                 decode_context_lens.append(end_pos)
 
+        max_pos_hint = max(position_ids) if position_ids else 0
         input_tensor = torch.tensor(input_ids, dtype=torch.long, device=self.device)
         pos_tensor = torch.tensor(position_ids, dtype=torch.long, device=self.device)
         meta = PagedBatchMetadata(
@@ -137,8 +180,118 @@ class PagedLLMEngine:
             decode_context_lens=torch.tensor(
                 decode_context_lens, dtype=torch.long, device=self.device
             ),
+            max_pos_hint=max_pos_hint,
         )
         return input_tensor, pos_tensor, meta, sampled_requests
+
+    def _match_graph_bucket(self, batch_size: int) -> int | None:
+        for b in self._graph_buckets:
+            if b >= batch_size:
+                return b
+        return None
+
+    def _get_or_capture_decode_graph(self, bucket_size: int) -> _DecodeGraphEntry:
+        cached = self._decode_graphs.get(bucket_size)
+        if cached is not None:
+            return cached
+
+        # Pre-expand rotary embedding cache on GPU outside CUDA Graph capture.
+        dummy_pos = torch.tensor([self._graph_rotary_limit - 1], device=self.device, dtype=torch.long)
+        self.model.model.rotary_emb.get_cos_sin(dummy_pos, max_pos_hint=self._graph_rotary_limit - 1)
+
+        input_ids = torch.zeros((bucket_size,), dtype=torch.long, device=self.device)
+        position_ids = torch.zeros((bucket_size,), dtype=torch.long, device=self.device)
+        slot_mapping = torch.full(
+            (bucket_size,), self._scratch_slot, dtype=torch.long, device=self.device
+        )
+        decode_block_tables = torch.full(
+            (bucket_size, self._graph_max_blocks),
+            self._scratch_block_id,
+            dtype=torch.long,
+            device=self.device,
+        )
+        decode_context_lens = torch.ones((bucket_size,), dtype=torch.long, device=self.device)
+        sample_indices = torch.arange(bucket_size, dtype=torch.long, device=self.device)
+        empty_long = torch.empty((0, 0), dtype=torch.long, device=self.device)
+
+        meta = PagedBatchMetadata(
+            slot_mapping=slot_mapping,
+            sample_indices=sample_indices,
+            prefill_q_lens=[],
+            prefill_kv_lens=[],
+            prefill_block_tables=empty_long,
+            decode_block_tables=decode_block_tables,
+            decode_context_lens=decode_context_lens,
+            max_pos_hint=self._graph_rotary_limit - 1,
+        )
+
+        capture_stream = torch.cuda.Stream(device=self.device)
+        torch.cuda.synchronize(self.device)
+        with torch.cuda.stream(capture_stream):
+            for _ in range(2):
+                _ = self.model.forward_paged(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    paged_pool=self.kv_pool,
+                    batch_meta=meta,
+                    use_triton=self.use_triton,
+                    use_flash_decoding=self.use_flash_decoding,
+                )
+        capture_stream.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, pool=self._cuda_graph_pool, stream=capture_stream):
+            output_logits = self.model.forward_paged(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                paged_pool=self.kv_pool,
+                batch_meta=meta,
+                use_triton=self.use_triton,
+                use_flash_decoding=self.use_flash_decoding,
+            )
+        capture_stream.synchronize()
+
+        entry = _DecodeGraphEntry(
+            bucket_size=bucket_size,
+            graph=graph,
+            input_ids=input_ids,
+            position_ids=position_ids,
+            slot_mapping=slot_mapping,
+            decode_block_tables=decode_block_tables,
+            decode_context_lens=decode_context_lens,
+            sample_indices=sample_indices,
+            batch_meta=meta,
+            output_logits=output_logits,
+        )
+        self._decode_graphs[bucket_size] = entry
+        return entry
+
+    def _replay_decode_graph(
+        self,
+        bucket_size: int,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        meta: PagedBatchMetadata,
+    ) -> torch.Tensor:
+        entry = self._get_or_capture_decode_graph(bucket_size)
+        real_b = meta.num_decode
+        actual_blocks = meta.decode_block_tables.shape[1]
+
+        entry.input_ids[:real_b].copy_(input_ids)
+        entry.position_ids[:real_b].copy_(position_ids)
+        entry.slot_mapping[:real_b].copy_(meta.slot_mapping)
+        entry.decode_context_lens[:real_b].copy_(meta.decode_context_lens)
+        if actual_blocks > 0:
+            entry.decode_block_tables[:real_b, :actual_blocks].copy_(meta.decode_block_tables)
+        if real_b < bucket_size:
+            entry.input_ids[real_b:].zero_()
+            entry.position_ids[real_b:].zero_()
+            entry.slot_mapping[real_b:].fill_(self._scratch_slot)
+            entry.decode_block_tables[real_b:, 0].fill_(self._scratch_block_id)
+            entry.decode_context_lens[real_b:].fill_(1)
+
+        entry.graph.replay()
+        return entry.output_logits[:real_b]
 
     def step(self, seed: int = 0) -> list[GenerationRequest]:
         """Execute one continuous-batching iteration and return requests finished in this step."""
@@ -149,14 +302,27 @@ class PagedLLMEngine:
         input_ids, position_ids, meta, sampled_requests = self._build_batch(
             sched_out.prefill_chunks, sched_out.decode_chunks
         )
-        logits = self.model.forward_paged(
-            input_ids=input_ids,
-            position_ids=position_ids,
-            paged_pool=self.kv_pool,
-            batch_meta=meta,
-            use_triton=self.use_triton,
-            use_flash_decoding=self.use_flash_decoding,
-        )
+        logits: torch.Tensor | None = None
+        if (
+            self.use_cuda_graph
+            and not sched_out.prefill_chunks
+            and meta.num_decode > 0
+            and meta.decode_block_tables.shape[1] <= self._graph_max_blocks
+            and (meta.max_pos_hint or 0) < self._graph_rotary_limit
+        ):
+            bucket = self._match_graph_bucket(meta.num_decode)
+            if bucket is not None:
+                logits = self._replay_decode_graph(bucket, input_ids, position_ids, meta)
+
+        if logits is None:
+            logits = self.model.forward_paged(
+                input_ids=input_ids,
+                position_ids=position_ids,
+                paged_pool=self.kv_pool,
+                batch_meta=meta,
+                use_triton=self.use_triton,
+                use_flash_decoding=self.use_flash_decoding,
+            )
         gen = torch.Generator(device=self.device).manual_seed(seed)
         next_tokens = sample_tokens(
             logits, [req.sampling_params for req in sampled_requests], generator=gen

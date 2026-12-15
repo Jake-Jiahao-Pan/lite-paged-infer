@@ -221,7 +221,7 @@ class DecoderModel(nn.Module):
         use_triton: bool = False,
         use_flash_decoding: bool = True,
     ) -> torch.Tensor:
-        cos_sin = self.rotary_emb.get_cos_sin(position_ids)
+        cos_sin = self.rotary_emb.get_cos_sin(position_ids, max_pos_hint=batch_meta.max_pos_hint)
         if not use_triton:
             batch_meta.ensure_attention_masks(paged_pool.block_size)
         hidden_states = self.embed_tokens(input_ids)
@@ -256,9 +256,11 @@ class DecoderCausalLM(nn.Module):
         super().__init__()
         self.config = config
         self.model = DecoderModel(config)
-        self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
         if config.tie_word_embeddings:
+            self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False, device="meta")
             self.lm_head.weight = self.model.embed_tokens.weight
+        else:
+            self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.lm_head(hidden_states)
