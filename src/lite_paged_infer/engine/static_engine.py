@@ -26,6 +26,7 @@ class StaticBatchLLMEngine:
         kv_dtype: torch.dtype | None = None,
     ) -> None:
         self.model = model
+        self.model.pack_fused_weights()
         self.config = model.config
         first_param = next(model.parameters())
         self.device = first_param.device

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn as nn
 
+from lite_paged_infer.kernels import TRITON_AVAILABLE, triton_fused_add_rms_norm_inplace
 from lite_paged_infer.model.config import ModelConfig
 from lite_paged_infer.model.layers import CausalSelfAttention, RMSNorm, RotaryEmbedding, SwiGLU
 
@@ -86,14 +87,12 @@ class DecoderBlock(nn.Module):
         use_triton: bool = False,
         use_flash_decoding: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if use_triton:
-            from lite_paged_infer.kernels.triton_rmsnorm import triton_fused_add_rms_norm
-
+        if use_triton and TRITON_AVAILABLE and hidden_states.is_cuda:
             if residual is None:
                 normed = self.input_layernorm(hidden_states, use_triton=True)
                 residual = hidden_states
             else:
-                normed, residual = triton_fused_add_rms_norm(
+                normed, residual = triton_fused_add_rms_norm_inplace(
                     hidden_states,
                     residual,
                     self.input_layernorm.weight,
@@ -109,13 +108,13 @@ class DecoderBlock(nn.Module):
                 use_triton=True,
                 use_flash_decoding=use_flash_decoding,
             )
-            mlp_in, residual = triton_fused_add_rms_norm(
+            mlp_in, residual = triton_fused_add_rms_norm_inplace(
                 attn_out,
                 residual,
                 self.post_attention_layernorm.weight,
                 self.post_attention_layernorm.eps,
             )
-            return self.mlp(mlp_in), residual
+            return self.mlp(mlp_in, use_triton=True), residual
 
         base = hidden_states if residual is None else (residual + hidden_states)
         attn_out = self.self_attn.forward_paged(
@@ -221,10 +220,14 @@ class DecoderModel(nn.Module):
         use_triton: bool = False,
         use_flash_decoding: bool = True,
     ) -> torch.Tensor:
-        cos_sin = self.rotary_emb.get_cos_sin(position_ids, max_pos_hint=batch_meta.max_pos_hint)
+        hidden_states = self.embed_tokens(input_ids)
+        cos_sin = self.rotary_emb.get_cos_sin(
+            position_ids,
+            max_pos_hint=batch_meta.max_pos_hint,
+            dtype=hidden_states.dtype,
+        )
         if not use_triton:
             batch_meta.ensure_attention_masks(paged_pool.block_size)
-        hidden_states = self.embed_tokens(input_ids)
         residual: torch.Tensor | None = None
         for layer in self.layers:
             hidden_states, residual = layer.forward_paged(
@@ -239,10 +242,8 @@ class DecoderModel(nn.Module):
                 use_flash_decoding=use_flash_decoding,
             )
         assert residual is not None
-        if use_triton:
-            from lite_paged_infer.kernels.triton_rmsnorm import triton_fused_add_rms_norm
-
-            normed, _ = triton_fused_add_rms_norm(
+        if use_triton and TRITON_AVAILABLE and hidden_states.is_cuda:
+            normed, _ = triton_fused_add_rms_norm_inplace(
                 hidden_states, residual, self.norm.weight, self.norm.eps
             )
             return normed
@@ -261,6 +262,12 @@ class DecoderCausalLM(nn.Module):
             self.lm_head.weight = self.model.embed_tokens.weight
         else:
             self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False)
+
+    def pack_fused_weights(self) -> None:
+        """Pack QKV and Gate+Up projections into contiguous matrices for single-GEMM inference."""
+        for layer in self.model.layers:
+            layer.self_attn.pack_fused_weights()
+            layer.mlp.pack_fused_weights()
 
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.lm_head(hidden_states)
@@ -316,6 +323,8 @@ class DecoderCausalLM(nn.Module):
             use_triton=use_triton,
             use_flash_decoding=use_flash_decoding,
         )
+        if batch_meta.all_decode_sampled:
+            return self.compute_logits(hidden)
         if batch_meta.sample_indices.numel() == 0:
             return hidden.new_empty((0, self.config.vocab_size))
         sampled_hidden = hidden[batch_meta.sample_indices]

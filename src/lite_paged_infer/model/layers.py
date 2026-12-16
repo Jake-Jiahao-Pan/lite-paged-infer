@@ -7,6 +7,13 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
+from lite_paged_infer.kernels import (
+    TRITON_AVAILABLE,
+    triton_fused_qkv_rope_and_kv_write,
+    triton_rms_norm,
+    triton_silu_and_mul,
+)
+from lite_paged_infer.kv_cache.cache_pool import get_hadamard_matrix, paged_attention_varlen
 from lite_paged_infer.model.config import ModelConfig
 
 if TYPE_CHECKING:
@@ -26,9 +33,7 @@ class RMSNorm(nn.Module):
         self.eps = eps
 
     def forward(self, x: torch.Tensor, use_triton: bool = False) -> torch.Tensor:
-        if use_triton:
-            from lite_paged_infer.kernels.triton_rmsnorm import triton_rms_norm
-
+        if use_triton and TRITON_AVAILABLE and x.is_cuda:
             return triton_rms_norm(x, self.weight, self.eps)
         input_dtype = x.dtype
         x_fp32 = x.to(torch.float32)
@@ -50,6 +55,10 @@ class RotaryEmbedding(nn.Module):
         self.head_dim = head_dim
         self.max_position_embeddings = max_position_embeddings
         self.base = base
+        self._cos_typed: torch.Tensor | None = None
+        self._sin_typed: torch.Tensor | None = None
+        self._typed_dtype: torch.dtype | None = None
+        self._typed_device: torch.device | None = None
 
         inv_freq = 1.0 / (
             base ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim)
@@ -64,23 +73,40 @@ class RotaryEmbedding(nn.Module):
         self.register_buffer("cos_cached", emb.cos(), persistent=False)
         self.register_buffer("sin_cached", emb.sin(), persistent=False)
         self.max_seq_len_cached = seq_len
+        self._cos_typed = None
+        self._sin_typed = None
+        self._typed_dtype = None
+        self._typed_device = None
 
     def get_cos_sin(
-        self, position_ids: torch.Tensor, max_pos_hint: int | None = None
+        self,
+        position_ids: torch.Tensor,
+        max_pos_hint: int | None = None,
+        dtype: torch.dtype | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """Return (cos, sin) indexed by arbitrary integer position_ids."""
         if max_pos_hint is not None:
             max_pos = max_pos_hint + 1
         elif self.cos_cached.device == position_ids.device and position_ids.numel() <= self.max_seq_len_cached:
-            # Fast path when device already matches and cache covers standard positions;
-            # rebuild only if max exceeds cache.
             max_pos = int(position_ids.max().item()) + 1 if position_ids.numel() > 0 else 1
         else:
             max_pos = int(position_ids.max().item()) + 1 if position_ids.numel() > 0 else 1
         if max_pos > self.max_seq_len_cached or self.cos_cached.device != position_ids.device:
             new_limit = max(max_pos, self.max_seq_len_cached)
             self._build_cache(new_limit, device=position_ids.device)
-        return self.cos_cached[position_ids], self.sin_cached[position_ids]
+        if dtype is None or dtype == self.cos_cached.dtype:
+            return self.cos_cached[position_ids], self.sin_cached[position_ids]
+        if (
+            self._cos_typed is None
+            or self._typed_dtype != dtype
+            or self._typed_device != position_ids.device
+        ):
+            self._cos_typed = self.cos_cached.to(dtype=dtype)
+            self._sin_typed = self.sin_cached.to(dtype=dtype)
+            self._typed_dtype = dtype
+            self._typed_device = position_ids.device
+        assert self._cos_typed is not None and self._sin_typed is not None
+        return self._cos_typed[position_ids], self._sin_typed[position_ids]
 
 
 def _rotate_half(x: torch.Tensor) -> torch.Tensor:
@@ -95,23 +121,54 @@ def apply_rotary_emb(
     sin: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Apply RoPE to q and k for either [T, H, D] ragged or [B, S, H, D] dense layouts."""
-    cos = cos.unsqueeze(-2).to(q.dtype)
-    sin = sin.unsqueeze(-2).to(q.dtype)
+    if cos.dtype != q.dtype:
+        cos = cos.to(q.dtype)
+    if sin.dtype != q.dtype:
+        sin = sin.to(q.dtype)
+    cos = cos.unsqueeze(-2)
+    sin = sin.unsqueeze(-2)
     q_embed = (q * cos) + (_rotate_half(q) * sin)
     k_embed = (k * cos) + (_rotate_half(k) * sin)
     return q_embed, k_embed
 
 
 class SwiGLU(nn.Module):
-    """SwiGLU Feed-Forward Network."""
+    """SwiGLU Feed-Forward Network supporting packed single-GEMM + Triton SwiGLU."""
 
     def __init__(self, hidden_size: int, intermediate_size: int) -> None:
         super().__init__()
         self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
+        self._gate_up_weight: torch.Tensor | None = None
+        self.register_load_state_dict_post_hook(self._invalidate_fused_weights)
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    @staticmethod
+    def _invalidate_fused_weights(module: "SwiGLU", _incompatible: object) -> None:
+        module._gate_up_weight = None
+
+    def pack_fused_weights(self) -> None:
+        w_g = self.gate_proj.weight.data
+        w_u = self.up_proj.weight.data
+        if (
+            self._gate_up_weight is not None
+            and self._gate_up_weight.device == w_g.device
+            and self._gate_up_weight.dtype == w_g.dtype
+        ):
+            return
+        self._gate_up_weight = torch.cat([w_g, w_u], dim=0).contiguous()
+
+    def forward(self, x: torch.Tensor, use_triton: bool = False) -> torch.Tensor:
+        if (
+            self._gate_up_weight is not None
+            and self._gate_up_weight.device == x.device
+            and self._gate_up_weight.dtype == x.dtype
+        ):
+            gu = F.linear(x, self._gate_up_weight)
+            if use_triton and TRITON_AVAILABLE and x.is_cuda:
+                return self.down_proj(triton_silu_and_mul(gu))
+            gate, up = gu.chunk(2, dim=-1)
+            return self.down_proj(F.silu(gate) * up)
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -126,18 +183,47 @@ class CausalSelfAttention(nn.Module):
         self.num_kv_groups = config.num_kv_groups
         assert config.head_dim is not None
         self.head_dim = config.head_dim
+        self.q_dim = self.num_heads * self.head_dim
+        self.kv_dim = self.num_kv_heads * self.head_dim
         self.scale = 1.0 / math.sqrt(self.head_dim)
 
         self.q_proj = nn.Linear(
-            config.hidden_size, self.num_heads * self.head_dim, bias=config.attention_bias
+            config.hidden_size, self.q_dim, bias=config.attention_bias
         )
         self.k_proj = nn.Linear(
-            config.hidden_size, self.num_kv_heads * self.head_dim, bias=config.attention_bias
+            config.hidden_size, self.kv_dim, bias=config.attention_bias
         )
         self.v_proj = nn.Linear(
-            config.hidden_size, self.num_kv_heads * self.head_dim, bias=config.attention_bias
+            config.hidden_size, self.kv_dim, bias=config.attention_bias
         )
-        self.o_proj = nn.Linear(self.num_heads * self.head_dim, config.hidden_size, bias=False)
+        self.o_proj = nn.Linear(self.q_dim, config.hidden_size, bias=False)
+        self._qkv_weight: torch.Tensor | None = None
+        self._qkv_bias: torch.Tensor | None = None
+        self.register_load_state_dict_post_hook(self._invalidate_fused_weights)
+
+    @staticmethod
+    def _invalidate_fused_weights(module: "CausalSelfAttention", _incompatible: object) -> None:
+        module._qkv_weight = None
+        module._qkv_bias = None
+
+    def pack_fused_weights(self) -> None:
+        w_q = self.q_proj.weight.data
+        if (
+            self._qkv_weight is not None
+            and self._qkv_weight.device == w_q.device
+            and self._qkv_weight.dtype == w_q.dtype
+        ):
+            return
+        self._qkv_weight = torch.cat(
+            [w_q, self.k_proj.weight.data, self.v_proj.weight.data], dim=0
+        ).contiguous()
+        if self.q_proj.bias is not None:
+            assert self.k_proj.bias is not None and self.v_proj.bias is not None
+            self._qkv_bias = torch.cat(
+                [self.q_proj.bias.data, self.k_proj.bias.data, self.v_proj.bias.data], dim=0
+            ).contiguous()
+        else:
+            self._qkv_bias = None
 
     def _project_qkv(
         self,
@@ -147,10 +233,25 @@ class CausalSelfAttention(nn.Module):
         cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         lead_shape = hidden_states.shape[:-1]
-        q = self.q_proj(hidden_states).view(*lead_shape, self.num_heads, self.head_dim)
-        k = self.k_proj(hidden_states).view(*lead_shape, self.num_kv_heads, self.head_dim)
-        v = self.v_proj(hidden_states).view(*lead_shape, self.num_kv_heads, self.head_dim)
-        cos, sin = cos_sin if cos_sin is not None else rotary_emb.get_cos_sin(position_ids)
+        if (
+            self._qkv_weight is not None
+            and self._qkv_weight.device == hidden_states.device
+            and self._qkv_weight.dtype == hidden_states.dtype
+        ):
+            qkv = F.linear(hidden_states, self._qkv_weight, self._qkv_bias)
+            q_flat, k_flat, v_flat = qkv.split([self.q_dim, self.kv_dim, self.kv_dim], dim=-1)
+            q = q_flat.view(*lead_shape, self.num_heads, self.head_dim)
+            k = k_flat.view(*lead_shape, self.num_kv_heads, self.head_dim)
+            v = v_flat.view(*lead_shape, self.num_kv_heads, self.head_dim)
+        else:
+            q = self.q_proj(hidden_states).view(*lead_shape, self.num_heads, self.head_dim)
+            k = self.k_proj(hidden_states).view(*lead_shape, self.num_kv_heads, self.head_dim)
+            v = self.v_proj(hidden_states).view(*lead_shape, self.num_kv_heads, self.head_dim)
+        cos, sin = (
+            cos_sin
+            if cos_sin is not None
+            else rotary_emb.get_cos_sin(position_ids, dtype=hidden_states.dtype)
+        )
         q, k = apply_rotary_emb(q, k, cos, sin)
         return q, k, v
 
@@ -240,12 +341,47 @@ class CausalSelfAttention(nn.Module):
         use_flash_decoding: bool = True,
     ) -> torch.Tensor:
         """Varlen ragged attention over non-contiguous physical KV blocks."""
-        from lite_paged_infer.kv_cache.cache_pool import paged_attention_varlen
-
-        q, k, v = self._project_qkv(hidden_states, position_ids, rotary_emb, cos_sin=cos_sin)
-        paged_pool.write_tokens(self.layer_idx, k, v, batch_meta.slot_mapping)
+        is_had = paged_pool.kv_quant == "int8_had"
         k_scales = paged_pool.k_scales[self.layer_idx] if paged_pool.k_scales is not None else None
         v_scales = paged_pool.v_scales[self.layer_idx] if paged_pool.v_scales is not None else None
+
+        if (
+            use_triton
+            and TRITON_AVAILABLE
+            and hidden_states.is_cuda
+            and not is_had
+            and self._qkv_weight is not None
+            and self._qkv_weight.device == hidden_states.device
+            and self._qkv_weight.dtype == hidden_states.dtype
+        ):
+            qkv = F.linear(hidden_states, self._qkv_weight, self._qkv_bias)
+            cos, sin = (
+                cos_sin
+                if cos_sin is not None
+                else rotary_emb.get_cos_sin(position_ids, dtype=hidden_states.dtype)
+            )
+            q = triton_fused_qkv_rope_and_kv_write(
+                qkv=qkv,
+                cos=cos,
+                sin=sin,
+                slot_mapping=batch_meta.slot_mapping,
+                k_cache=paged_pool.k_cache[self.layer_idx],
+                v_cache=paged_pool.v_cache[self.layer_idx],
+                num_q_heads=self.num_heads,
+                num_kv_heads=self.num_kv_heads,
+                head_dim=self.head_dim,
+                k_scales=k_scales,
+                v_scales=v_scales,
+            )
+        else:
+            q, k, v = self._project_qkv(hidden_states, position_ids, rotary_emb, cos_sin=cos_sin)
+            if is_had:
+                h_mat = get_hadamard_matrix(self.head_dim, q.device, q.dtype)
+                q = q @ h_mat
+                k = k @ h_mat
+                v = v @ h_mat
+            paged_pool.write_tokens(self.layer_idx, k, v, batch_meta.slot_mapping)
+
         attn_out = paged_attention_varlen(
             q=q,
             k_cache=paged_pool.k_cache[self.layer_idx],
@@ -257,5 +393,8 @@ class CausalSelfAttention(nn.Module):
             v_scales=v_scales,
             use_flash_decoding=use_flash_decoding,
         )
-        attn_out = attn_out.reshape(hidden_states.shape[0], self.num_heads * self.head_dim)
+        if is_had:
+            h_mat = get_hadamard_matrix(self.head_dim, attn_out.device, attn_out.dtype)
+            attn_out = attn_out @ h_mat
+        attn_out = attn_out.reshape(hidden_states.shape[0], self.q_dim)
         return self.o_proj(attn_out)

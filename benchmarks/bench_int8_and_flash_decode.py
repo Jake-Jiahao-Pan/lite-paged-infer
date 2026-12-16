@@ -55,7 +55,7 @@ def benchmark_flash_decoding_splitk() -> list[dict]:
             dtype=torch.long,
         )
         ctx_lens = torch.full((batch_size,), ctx_len, device="cuda", dtype=torch.long)
-        splits = choose_flash_decode_splits(batch_size, num_q_heads, blocks_per_seq)
+        splits = choose_flash_decode_splits(batch_size, num_kv_heads, blocks_per_seq)
 
         ms_pt = float(
             triton.testing.do_bench(

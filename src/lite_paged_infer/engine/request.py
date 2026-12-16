@@ -38,6 +38,14 @@ class GenerationRequest:
     status: RequestStatus = RequestStatus.WAITING
     num_cached_prefix_tokens: int = 0
     preemption_count: int = 0
+    _all_token_ids: list[int] = field(default_factory=list, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        self._all_token_ids = (
+            list(self.prompt_token_ids)
+            if not self.output_token_ids
+            else (self.prompt_token_ids + self.output_token_ids)
+        )
 
     @property
     def prompt_len(self) -> int:
@@ -49,9 +57,14 @@ class GenerationRequest:
 
     @property
     def all_token_ids(self) -> list[int]:
-        if not self.output_token_ids:
-            return self.prompt_token_ids
-        return self.prompt_token_ids + self.output_token_ids
+        expected = len(self.prompt_token_ids) + len(self.output_token_ids)
+        if len(self._all_token_ids) != expected:
+            self._all_token_ids = (
+                list(self.prompt_token_ids)
+                if not self.output_token_ids
+                else (self.prompt_token_ids + self.output_token_ids)
+            )
+        return self._all_token_ids
 
     @property
     def is_finished(self) -> bool:
@@ -62,6 +75,10 @@ class GenerationRequest:
         if self.first_token_time is None:
             self.first_token_time = timestamp
         self.output_token_ids.append(token_id)
+        if len(self._all_token_ids) + 1 == len(self.prompt_token_ids) + len(self.output_token_ids):
+            self._all_token_ids.append(token_id)
+        else:
+            self._all_token_ids = self.prompt_token_ids + self.output_token_ids
 
         hit_eos = (not self.sampling_params.ignore_eos) and (token_id == eos_token_id)
         hit_limit = self.output_len >= self.sampling_params.max_new_tokens

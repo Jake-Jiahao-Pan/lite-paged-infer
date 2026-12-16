@@ -34,9 +34,11 @@ if TRITON_AVAILABLE:
         stride_ksb,
         stride_kst,
         stride_ksh,
+        stride_ksg,
         stride_vsb,
         stride_vst,
         stride_vsh,
+        stride_vsg,
         stride_bt_b,
         stride_bt_m,
         stride_ot,
@@ -48,6 +50,8 @@ if TRITON_AVAILABLE:
         BLOCK_N: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         HEAD_DIM_PAD: tl.constexpr,
+        NUM_GROUPS: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
         USE_INT8_KV: tl.constexpr,
     ) -> None:
         """Tensor-core (tl.dot) block-tiled FlashAttention prefill directly over paged KV blocks."""
@@ -99,12 +103,25 @@ if TRITON_AVAILABLE:
             )
             k_blk = tl.load(k_base, mask=kv_mask, other=0.0)
             if USE_INT8_KV:
-                k_sc = tl.load(
-                    k_scales_ptr + phys_blk * stride_ksb + offs_n * stride_kst + kv_head_idx * stride_ksh,
-                    mask=kv_valid,
-                    other=1.0,
-                ).to(tl.float32)
-                k_blk = (k_blk.to(tl.float32) * k_sc[:, None]).to(q_tile.dtype)
+                if NUM_GROUPS == 1:
+                    k_sc = tl.load(
+                        k_scales_ptr + phys_blk * stride_ksb + offs_n * stride_kst + kv_head_idx * stride_ksh,
+                        mask=kv_valid,
+                        other=1.0,
+                    ).to(tl.float32)
+                    k_blk = (k_blk.to(tl.float32) * k_sc[:, None]).to(q_tile.dtype)
+                else:
+                    grp_idx = offs_d // GROUP_SIZE
+                    k_sc = tl.load(
+                        k_scales_ptr
+                        + phys_blk * stride_ksb
+                        + offs_n[:, None] * stride_kst
+                        + kv_head_idx * stride_ksh
+                        + grp_idx[None, :] * stride_ksg,
+                        mask=kv_mask,
+                        other=1.0,
+                    ).to(tl.float32)
+                    k_blk = (k_blk.to(tl.float32) * k_sc).to(q_tile.dtype)
 
             qk = tl.dot(q_tile, tl.trans(k_blk)) * scale
             causal_mask = (kv_abs[None, :] <= q_abs[:, None]) & kv_valid[None, :] & m_mask[:, None]
@@ -125,12 +142,25 @@ if TRITON_AVAILABLE:
             )
             v_blk = tl.load(v_base, mask=kv_mask, other=0.0)
             if USE_INT8_KV:
-                v_sc = tl.load(
-                    v_scales_ptr + phys_blk * stride_vsb + offs_n * stride_vst + kv_head_idx * stride_vsh,
-                    mask=kv_valid,
-                    other=1.0,
-                ).to(tl.float32)
-                v_blk = (v_blk.to(tl.float32) * v_sc[:, None]).to(q_tile.dtype)
+                if NUM_GROUPS == 1:
+                    v_sc = tl.load(
+                        v_scales_ptr + phys_blk * stride_vsb + offs_n * stride_vst + kv_head_idx * stride_vsh,
+                        mask=kv_valid,
+                        other=1.0,
+                    ).to(tl.float32)
+                    v_blk = (v_blk.to(tl.float32) * v_sc[:, None]).to(q_tile.dtype)
+                else:
+                    grp_idx = offs_d // GROUP_SIZE
+                    v_sc = tl.load(
+                        v_scales_ptr
+                        + phys_blk * stride_vsb
+                        + offs_n[:, None] * stride_vst
+                        + kv_head_idx * stride_vsh
+                        + grp_idx[None, :] * stride_vsg,
+                        mask=kv_mask,
+                        other=1.0,
+                    ).to(tl.float32)
+                    v_blk = (v_blk.to(tl.float32) * v_sc).to(q_tile.dtype)
 
             acc = acc * alpha[:, None] + tl.dot(p.to(v_blk.dtype), v_blk)
             m_i = m_new
@@ -164,9 +194,11 @@ if TRITON_AVAILABLE:
         stride_ksb,
         stride_kst,
         stride_ksh,
+        stride_ksg,
         stride_vsb,
         stride_vst,
         stride_vsh,
+        stride_vsg,
         stride_bt_b,
         stride_bt_m,
         stride_ob,
@@ -177,6 +209,8 @@ if TRITON_AVAILABLE:
         BLOCK_SIZE: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         HEAD_DIM_PAD: tl.constexpr,
+        NUM_GROUPS: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
         USE_INT8_KV: tl.constexpr,
     ) -> None:
         """Single-stage online-softmax PagedAttention for arbitrary block_size / MHA."""
@@ -212,12 +246,25 @@ if TRITON_AVAILABLE:
             )
             k_blk = tl.load(k_base, mask=kv_mask, other=0.0).to(tl.float32)
             if USE_INT8_KV:
-                k_sc = tl.load(
-                    k_scales_ptr + phys_blk * stride_ksb + offs_blk * stride_kst + kv_head_idx * stride_ksh,
-                    mask=tok_mask,
-                    other=1.0,
-                ).to(tl.float32)
-                k_blk = k_blk * k_sc[:, None]
+                if NUM_GROUPS == 1:
+                    k_sc = tl.load(
+                        k_scales_ptr + phys_blk * stride_ksb + offs_blk * stride_kst + kv_head_idx * stride_ksh,
+                        mask=tok_mask,
+                        other=1.0,
+                    ).to(tl.float32)
+                    k_blk = k_blk * k_sc[:, None]
+                else:
+                    grp_idx = offs_d // GROUP_SIZE
+                    k_sc = tl.load(
+                        k_scales_ptr
+                        + phys_blk * stride_ksb
+                        + offs_blk[:, None] * stride_kst
+                        + kv_head_idx * stride_ksh
+                        + grp_idx[None, :] * stride_ksg,
+                        mask=kv_mask,
+                        other=1.0,
+                    ).to(tl.float32)
+                    k_blk = k_blk * k_sc
 
             qk = tl.sum(q[None, :] * k_blk, axis=1) * scale
             qk = tl.where(tok_mask, qk, -float("inf"))
@@ -237,12 +284,25 @@ if TRITON_AVAILABLE:
             )
             v_blk = tl.load(v_base, mask=kv_mask, other=0.0).to(tl.float32)
             if USE_INT8_KV:
-                v_sc = tl.load(
-                    v_scales_ptr + phys_blk * stride_vsb + offs_blk * stride_vst + kv_head_idx * stride_vsh,
-                    mask=tok_mask,
-                    other=1.0,
-                ).to(tl.float32)
-                v_blk = v_blk * v_sc[:, None]
+                if NUM_GROUPS == 1:
+                    v_sc = tl.load(
+                        v_scales_ptr + phys_blk * stride_vsb + offs_blk * stride_vst + kv_head_idx * stride_vsh,
+                        mask=tok_mask,
+                        other=1.0,
+                    ).to(tl.float32)
+                    v_blk = v_blk * v_sc[:, None]
+                else:
+                    grp_idx = offs_d // GROUP_SIZE
+                    v_sc = tl.load(
+                        v_scales_ptr
+                        + phys_blk * stride_vsb
+                        + offs_blk[:, None] * stride_vst
+                        + kv_head_idx * stride_vsh
+                        + grp_idx[None, :] * stride_vsg,
+                        mask=kv_mask,
+                        other=1.0,
+                    ).to(tl.float32)
+                    v_blk = v_blk * v_sc
 
             acc = acc * alpha + tl.sum(p[:, None] * v_blk, axis=0)
             m_i = m_new
@@ -278,9 +338,11 @@ if TRITON_AVAILABLE:
         stride_ksb,
         stride_kst,
         stride_ksh,
+        stride_ksg,
         stride_vsb,
         stride_vst,
         stride_vsh,
+        stride_vsg,
         stride_bt_b,
         stride_bt_m,
         stride_mob,
@@ -300,6 +362,8 @@ if TRITON_AVAILABLE:
         BLOCK_SIZE: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         HEAD_DIM_PAD: tl.constexpr,
+        NUM_GROUPS: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
         USE_INT8_KV: tl.constexpr,
         WRITE_SPLIT: tl.constexpr,
     ) -> None:
@@ -359,12 +423,25 @@ if TRITON_AVAILABLE:
             )
             k_blk = tl.load(k_base, mask=kv_mask, other=0.0)
             if USE_INT8_KV:
-                k_sc = tl.load(
-                    k_scales_ptr + phys_blk * stride_ksb + offs_blk * stride_kst + kv_head_idx * stride_ksh,
-                    mask=tok_mask,
-                    other=1.0,
-                ).to(tl.float32)
-                k_blk = (k_blk.to(tl.float32) * k_sc[:, None]).to(q_tile.dtype)
+                if NUM_GROUPS == 1:
+                    k_sc = tl.load(
+                        k_scales_ptr + phys_blk * stride_ksb + offs_blk * stride_kst + kv_head_idx * stride_ksh,
+                        mask=tok_mask,
+                        other=1.0,
+                    ).to(tl.float32)
+                    k_blk = (k_blk.to(tl.float32) * k_sc[:, None]).to(q_tile.dtype)
+                else:
+                    grp_idx = offs_d // GROUP_SIZE
+                    k_sc = tl.load(
+                        k_scales_ptr
+                        + phys_blk * stride_ksb
+                        + offs_blk[:, None] * stride_kst
+                        + kv_head_idx * stride_ksh
+                        + grp_idx[None, :] * stride_ksg,
+                        mask=kv_mask,
+                        other=1.0,
+                    ).to(tl.float32)
+                    k_blk = (k_blk.to(tl.float32) * k_sc).to(q_tile.dtype)
 
             qk = tl.dot(q_tile, tl.trans(k_blk)) * scale
             qk = tl.where(tok_mask[None, :] & g_mask[:, None], qk, -float("inf"))
@@ -384,12 +461,25 @@ if TRITON_AVAILABLE:
             )
             v_blk = tl.load(v_base, mask=kv_mask, other=0.0)
             if USE_INT8_KV:
-                v_sc = tl.load(
-                    v_scales_ptr + phys_blk * stride_vsb + offs_blk * stride_vst + kv_head_idx * stride_vsh,
-                    mask=tok_mask,
-                    other=1.0,
-                ).to(tl.float32)
-                v_blk = (v_blk.to(tl.float32) * v_sc[:, None]).to(q_tile.dtype)
+                if NUM_GROUPS == 1:
+                    v_sc = tl.load(
+                        v_scales_ptr + phys_blk * stride_vsb + offs_blk * stride_vst + kv_head_idx * stride_vsh,
+                        mask=tok_mask,
+                        other=1.0,
+                    ).to(tl.float32)
+                    v_blk = (v_blk.to(tl.float32) * v_sc[:, None]).to(q_tile.dtype)
+                else:
+                    grp_idx = offs_d // GROUP_SIZE
+                    v_sc = tl.load(
+                        v_scales_ptr
+                        + phys_blk * stride_vsb
+                        + offs_blk[:, None] * stride_vst
+                        + kv_head_idx * stride_vsh
+                        + grp_idx[None, :] * stride_vsg,
+                        mask=kv_mask,
+                        other=1.0,
+                    ).to(tl.float32)
+                    v_blk = (v_blk.to(tl.float32) * v_sc).to(q_tile.dtype)
 
             acc = acc * alpha[:, None] + tl.dot(p.to(v_blk.dtype), v_blk)
             m_i = m_new
@@ -436,9 +526,11 @@ if TRITON_AVAILABLE:
         stride_ksb,
         stride_kst,
         stride_ksh,
+        stride_ksg,
         stride_vsb,
         stride_vst,
         stride_vsh,
+        stride_vsg,
         stride_bt_b,
         stride_bt_m,
         stride_mob,
@@ -454,6 +546,8 @@ if TRITON_AVAILABLE:
         BLOCK_SIZE: tl.constexpr,
         HEAD_DIM: tl.constexpr,
         HEAD_DIM_PAD: tl.constexpr,
+        NUM_GROUPS: tl.constexpr,
+        GROUP_SIZE: tl.constexpr,
         USE_INT8_KV: tl.constexpr,
     ) -> None:
         """Per-head Split-K Stage 1 fallback for MHA (NUM_KV_GROUPS=1) or block_size < 16."""
@@ -501,12 +595,25 @@ if TRITON_AVAILABLE:
             )
             k_blk = tl.load(k_base, mask=kv_mask, other=0.0).to(tl.float32)
             if USE_INT8_KV:
-                k_sc = tl.load(
-                    k_scales_ptr + phys_blk * stride_ksb + offs_blk * stride_kst + kv_head_idx * stride_ksh,
-                    mask=tok_mask,
-                    other=1.0,
-                ).to(tl.float32)
-                k_blk = k_blk * k_sc[:, None]
+                if NUM_GROUPS == 1:
+                    k_sc = tl.load(
+                        k_scales_ptr + phys_blk * stride_ksb + offs_blk * stride_kst + kv_head_idx * stride_ksh,
+                        mask=tok_mask,
+                        other=1.0,
+                    ).to(tl.float32)
+                    k_blk = k_blk * k_sc[:, None]
+                else:
+                    grp_idx = offs_d // GROUP_SIZE
+                    k_sc = tl.load(
+                        k_scales_ptr
+                        + phys_blk * stride_ksb
+                        + offs_blk[:, None] * stride_kst
+                        + kv_head_idx * stride_ksh
+                        + grp_idx[None, :] * stride_ksg,
+                        mask=kv_mask,
+                        other=1.0,
+                    ).to(tl.float32)
+                    k_blk = k_blk * k_sc
 
             qk = tl.sum(q[None, :] * k_blk, axis=1) * scale
             qk = tl.where(tok_mask, qk, -float("inf"))
@@ -526,12 +633,25 @@ if TRITON_AVAILABLE:
             )
             v_blk = tl.load(v_base, mask=kv_mask, other=0.0).to(tl.float32)
             if USE_INT8_KV:
-                v_sc = tl.load(
-                    v_scales_ptr + phys_blk * stride_vsb + offs_blk * stride_vst + kv_head_idx * stride_vsh,
-                    mask=tok_mask,
-                    other=1.0,
-                ).to(tl.float32)
-                v_blk = v_blk * v_sc[:, None]
+                if NUM_GROUPS == 1:
+                    v_sc = tl.load(
+                        v_scales_ptr + phys_blk * stride_vsb + offs_blk * stride_vst + kv_head_idx * stride_vsh,
+                        mask=tok_mask,
+                        other=1.0,
+                    ).to(tl.float32)
+                    v_blk = v_blk * v_sc[:, None]
+                else:
+                    grp_idx = offs_d // GROUP_SIZE
+                    v_sc = tl.load(
+                        v_scales_ptr
+                        + phys_blk * stride_vsb
+                        + offs_blk[:, None] * stride_vst
+                        + kv_head_idx * stride_vsh
+                        + grp_idx[None, :] * stride_vsg,
+                        mask=kv_mask,
+                        other=1.0,
+                    ).to(tl.float32)
+                    v_blk = v_blk * v_sc
 
             acc = acc * alpha + tl.sum(p[:, None] * v_blk, axis=0)
             m_i = m_new
@@ -599,15 +719,32 @@ def choose_flash_decode_splits(
     num_heads_in_grid: int,
     max_num_blocks: int,
 ) -> int:
-    """Select Split-K partitions to saturate GPU SMs at low batch size & long context."""
+    """Select Split-K partitions balancing SM occupancy against Stage-2 reduction cost."""
     if num_heads_in_grid <= 0 or num_seqs <= 0:
         return 1
     total_base_ctas = num_seqs * num_heads_in_grid
-    if total_base_ctas >= 64 or max_num_blocks < 8:
+    if total_base_ctas >= 48 or max_num_blocks < 8:
         return 1
-    target_ctas = 128
-    splits = max(1, min(16, target_ctas // max(1, total_base_ctas), max_num_blocks // 2))
-    return int(splits)
+    if total_base_ctas <= 14:
+        target_ctas = 128
+        splits = min(16, target_ctas // max(1, total_base_ctas), max_num_blocks // 2)
+        return max(1, int(splits))
+    if total_base_ctas < 24 and max_num_blocks < 12:
+        return 1
+    return max(1, min(2, max_num_blocks // 4))
+
+
+def _resolve_scale_groups(
+    use_int8: bool,
+    k_scales: torch.Tensor | None,
+    v_scales: torch.Tensor | None,
+    head_dim: int,
+    head_dim_pad: int,
+) -> tuple[int, int, int, int]:
+    if use_int8 and k_scales is not None and v_scales is not None and k_scales.ndim == 4:
+        num_groups = int(k_scales.shape[3])
+        return num_groups, head_dim // num_groups, k_scales.stride(3), v_scales.stride(3)
+    return 1, head_dim_pad, 0, 0
 
 
 def triton_paged_prefill_attention(
@@ -649,6 +786,9 @@ def triton_paged_prefill_attention(
 
     block_m = 32
     head_dim_pad = max(16, triton.next_power_of_2(head_dim))
+    num_groups, group_size, stride_ksg, stride_vsg = _resolve_scale_groups(
+        use_int8, k_scales, v_scales, head_dim, head_dim_pad
+    )
     grid = (num_seqs, num_q_heads, triton.cdiv(max_q_len, block_m))
     _paged_prefill_attention_kernel[grid](
         q_prefill,
@@ -675,9 +815,11 @@ def triton_paged_prefill_attention(
         ks_ptr.stride(0),
         ks_ptr.stride(1),
         ks_ptr.stride(2),
+        stride_ksg,
         vs_ptr.stride(0),
         vs_ptr.stride(1),
         vs_ptr.stride(2),
+        stride_vsg,
         prefill_block_tables.stride(0),
         prefill_block_tables.stride(1),
         out.stride(0),
@@ -689,6 +831,8 @@ def triton_paged_prefill_attention(
         BLOCK_N=block_size,
         HEAD_DIM=head_dim,
         HEAD_DIM_PAD=head_dim_pad,
+        NUM_GROUPS=num_groups,
+        GROUP_SIZE=group_size,
         USE_INT8_KV=use_int8,
         num_warps=4,
     )
@@ -734,6 +878,9 @@ def triton_paged_decode_attention(
     assert ks_ptr is not None and vs_ptr is not None
 
     max_blocks = decode_block_tables.shape[1]
+    num_groups, group_size, stride_ksg, stride_vsg = _resolve_scale_groups(
+        use_int8, k_scales, v_scales, head_dim, head_dim_pad
+    )
     can_use_gqa_dot = use_gqa_dot and (num_kv_groups > 1) and (block_size >= 16) and (head_dim >= 16)
 
     if can_use_gqa_dot:
@@ -784,9 +931,11 @@ def triton_paged_decode_attention(
             ks_ptr.stride(0),
             ks_ptr.stride(1),
             ks_ptr.stride(2),
+            stride_ksg,
             vs_ptr.stride(0),
             vs_ptr.stride(1),
             vs_ptr.stride(2),
+            stride_vsg,
             decode_block_tables.stride(0),
             decode_block_tables.stride(1),
             mid_out.stride(0),
@@ -806,6 +955,8 @@ def triton_paged_decode_attention(
             BLOCK_SIZE=block_size,
             HEAD_DIM=head_dim,
             HEAD_DIM_PAD=head_dim_pad,
+            NUM_GROUPS=num_groups,
+            GROUP_SIZE=group_size,
             USE_INT8_KV=use_int8,
             WRITE_SPLIT=write_split,
             num_warps=4,
@@ -864,9 +1015,11 @@ def triton_paged_decode_attention(
             ks_ptr.stride(0),
             ks_ptr.stride(1),
             ks_ptr.stride(2),
+            stride_ksg,
             vs_ptr.stride(0),
             vs_ptr.stride(1),
             vs_ptr.stride(2),
+            stride_vsg,
             decode_block_tables.stride(0),
             decode_block_tables.stride(1),
             out.stride(0),
@@ -877,6 +1030,8 @@ def triton_paged_decode_attention(
             BLOCK_SIZE=block_size,
             HEAD_DIM=head_dim,
             HEAD_DIM_PAD=head_dim_pad,
+            NUM_GROUPS=num_groups,
+            GROUP_SIZE=group_size,
             USE_INT8_KV=use_int8,
             num_warps=4,
         )
@@ -918,9 +1073,11 @@ def triton_paged_decode_attention(
         ks_ptr.stride(0),
         ks_ptr.stride(1),
         ks_ptr.stride(2),
+        stride_ksg,
         vs_ptr.stride(0),
         vs_ptr.stride(1),
         vs_ptr.stride(2),
+        stride_vsg,
         decode_block_tables.stride(0),
         decode_block_tables.stride(1),
         mid_out.stride(0),
@@ -936,6 +1093,8 @@ def triton_paged_decode_attention(
         BLOCK_SIZE=block_size,
         HEAD_DIM=head_dim,
         HEAD_DIM_PAD=head_dim_pad,
+        NUM_GROUPS=num_groups,
+        GROUP_SIZE=group_size,
         USE_INT8_KV=use_int8,
         num_warps=4,
     )

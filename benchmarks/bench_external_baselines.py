@@ -135,14 +135,7 @@ def _run_lite_engine(backend: str, model_dir: str, specs: list[WorkloadSpec], ma
     ]
     eng.generate(warm_reqs)
     if use_graph:
-        for half_bs in (1, 2, 4, 8):
-            if half_bs < warm_bs:
-                eng.generate(
-                    [
-                        GenerationRequest(f"w_{half_bs}_{i}", list(specs[i].prompt_ids[:16]), SamplingParams(max_new_tokens=3, ignore_eos=True))
-                        for i in range(half_bs)
-                    ]
-                )
+        eng.warmup_cuda_graphs()
 
     torch.cuda.synchronize()
     torch.cuda.reset_peak_memory_stats()

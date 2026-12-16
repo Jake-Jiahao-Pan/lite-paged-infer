@@ -181,10 +181,37 @@ class TestInt8KVCacheAndFlashDecode(unittest.TestCase):
         for r1, r2 in zip(reqs_pt_i8, reqs_tr_i8):
             self.assertEqual(r1.output_token_ids, r2.output_token_ids)
 
-        # 3. Verify FP16 INT8 pool allocates < 55% of FP16 unquantized pool
+        # 3. Verify FP16 INT8 and Hadamard INT8 pools allocate < 60% of FP16 unquantized pool
         eng_fp16 = PagedLLMEngine(model_fp16, num_blocks=64, block_size=16, kv_quant="none", use_triton=True)
         eng_int8 = PagedLLMEngine(model_fp16, num_blocks=64, block_size=16, kv_quant="int8", use_triton=True)
+        eng_had = PagedLLMEngine(model_fp16, num_blocks=64, block_size=16, kv_quant="int8_had", use_triton=True)
         self.assertLess(eng_int8.kv_pool.allocated_bytes(), eng_fp16.kv_pool.allocated_bytes() * 0.55)
+        self.assertLess(eng_had.kv_pool.allocated_bytes(), eng_fp16.kv_pool.allocated_bytes() * 0.60)
+
+        # 4. Verify int8_had parity across PyTorch and Triton + CUDA Graph
+        reqs_pt_had = [
+            GenerationRequest(rid, list(p), SamplingParams(max_new_tokens=n, ignore_eos=True))
+            for rid, p, n in specs
+        ]
+        reqs_tr_had = [
+            GenerationRequest(rid, list(p), SamplingParams(max_new_tokens=n, ignore_eos=True))
+            for rid, p, n in specs
+        ]
+        PagedLLMEngine(
+            model_fp32, num_blocks=64, block_size=16, kv_dtype=torch.float32, kv_quant="int8_had", use_triton=False
+        ).generate(reqs_pt_had)
+        PagedLLMEngine(
+            model_fp32,
+            num_blocks=64,
+            block_size=16,
+            kv_dtype=torch.float32,
+            kv_quant="int8_had",
+            use_triton=True,
+            use_flash_decoding=True,
+            use_cuda_graph=True,
+        ).generate(reqs_tr_had)
+        for r1, r2 in zip(reqs_pt_had, reqs_tr_had):
+            self.assertEqual(r1.output_token_ids, r2.output_token_ids)
 
 
 if __name__ == "__main__":

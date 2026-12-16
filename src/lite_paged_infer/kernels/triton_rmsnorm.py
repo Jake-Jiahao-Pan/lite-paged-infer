@@ -143,3 +143,43 @@ def triton_fused_add_rms_norm(
             num_warps=num_warps,
         )
     return norm_out.view_as(hidden_states), res_out.view_as(residual)
+
+
+def triton_fused_add_rms_norm_inplace(
+    hidden_states: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute RMSNorm(x + residual) while updating `residual` in-place to save allocation."""
+    if not TRITON_AVAILABLE or not hidden_states.is_cuda or not residual.is_contiguous():
+        return triton_fused_add_rms_norm(hidden_states, residual, weight, eps)
+
+    n_cols = hidden_states.shape[-1]
+    x_2d = hidden_states.contiguous().view(-1, n_cols)
+    res_2d = residual.view(-1, n_cols)
+    n_rows = x_2d.shape[0]
+    block_size = triton.next_power_of_2(n_cols)
+    if block_size > 8192:
+        updated = residual + hidden_states
+        residual.copy_(updated)
+        x_f32 = residual.float()
+        normed = x_f32 * torch.rsqrt(x_f32.pow(2).mean(dim=-1, keepdim=True) + eps)
+        return (weight * normed.to(weight.dtype)).to(residual.dtype), residual
+
+    norm_out = torch.empty_like(x_2d)
+    if n_rows > 0:
+        num_warps = 4 if block_size <= 1024 else (8 if block_size <= 4096 else 16)
+        _fused_add_rms_norm_kernel[(n_rows,)](
+            x_2d,
+            res_2d,
+            weight,
+            norm_out,
+            res_2d,
+            x_2d.stride(0),
+            n_cols,
+            eps,
+            BLOCK_SIZE=block_size,
+            num_warps=num_warps,
+        )
+    return norm_out.view_as(hidden_states), residual

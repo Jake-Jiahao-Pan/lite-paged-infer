@@ -17,12 +17,12 @@ This roadmap tracks the evolution of `lite-paged-infer` from a pure PyTorch page
   - Two-stage Split-K FlashDecoding with exact LSE reduction (**2.16x–5.38x** over 1-stage Triton at `B=1, L=512..4096`)
 - [x] **Bucketed CUDA Graph Decode Replay** (`PagedLLMEngine`, scratch sink block + `max_pos_hint`): Cuts decode TPOT P50 to **6.23–14.09 ms** and boosts end-to-end throughput **5.06x** over eager Triton
 - [x] **Real `Qwen2.5-0.5B-Instruct` Verification & External Baselines**:
-  - `0.000e+00` Step-0 logit diff and **100% EN/ZH token-for-token match** vs HF `transformers` (`hf_real_parity.json`)
-  - Real `wikitext-2-raw-v1` INT8 vs FP16 KV evaluation (`+1.34 PPL / +6.20%`, `-48.4%` KV VRAM, step 25–29 greedy branching documented in `real_model_int8_eval.json`)
-  - Isolated 24-request external benchmark: **`772.85 tok/s` (`1.92 s`)** vs HF Batched (`86.18 tok/s`), StaticBatch (`92.80 tok/s`), vLLM Eager (`237.86 tok/s`), and **`vLLM 0.19.0 CUDA Graph` (`831.89 tok/s`, `1.78 s`)**
+  - 100% EN/ZH token-for-token match vs HF `transformers` (`hf_real_parity.json`)
+  - Real `wikitext-2-raw-v1` `FP16` vs `INT8` vs `INT8-Had` (Hadamard + `group_size=16`) evaluation (`INT8-Had` reduces PPL delta from `+1.34 / +6.20%` down to `+0.47 / +2.17%` while saving `43.7%` KV VRAM, `real_model_int8_eval.json`)
+  - Isolated 24-request external benchmark after fused QKV/SwiGLU/RoPE+KV-Write, Split-K tuning & pinned-staging CUDA Graphs: **`1289.88 tok/s` (`1.15 s`)** vs HF Batched (`141.33 tok/s`), StaticBatch (`180.31 tok/s`), vLLM Eager (`413.21 tok/s`, ours Eager **`566.56 tok/s`**), and **`vLLM 0.19.0 CUDA Graph` (`1223.36 tok/s`, `1.21 s`)**
 
 ## Phase 3: Open-Source Contributions & Future Extensions (Active)
 Use the scheduler, KV cache, and Triton kernel experience built in Phases 1–2 to contribute upstream (see [PR_SPRINT_GUIDE.md](PR_SPRINT_GUIDE.md)):
 - **Target 1 (`vllm-project/vllm`)**: `v1/core` KV cache manager edge cases, prefix caching test coverage, and scheduler invariants
 - **Target 2 (`huggingface/transformers`)**: `DynamicCache` / `StaticCache` GQA and RoPE validation fixes
-- **Potential Engine Extensions**: Group-wise asymmetric INT4/INT8 KV quantization for `7B+` models, CUDA Graph support for fixed-shape chunked prefill, and an OpenAI-compatible async HTTP server
+- **Potential Engine Extensions**: Piecewise CUDA Graphs for mixed prefill+decode steps, INT4 residual/group-wise KV quantization for `7B+` models, and an OpenAI-compatible async HTTP server

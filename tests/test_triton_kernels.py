@@ -8,9 +8,12 @@ from lite_paged_infer.engine.request import GenerationRequest, SamplingParams
 from lite_paged_infer.kernels import (
     TRITON_AVAILABLE,
     triton_fused_add_rms_norm,
+    triton_fused_add_rms_norm_inplace,
+    triton_fused_qkv_rope_and_kv_write,
     triton_paged_decode_attention,
     triton_paged_prefill_attention,
     triton_rms_norm,
+    triton_silu_and_mul,
 )
 from lite_paged_infer.kv_cache.cache_pool import (
     _paged_decode_attention,
@@ -18,6 +21,7 @@ from lite_paged_infer.kv_cache.cache_pool import (
     quantize_kv_int8,
 )
 from lite_paged_infer.model.config import ModelConfig
+from lite_paged_infer.model.layers import apply_rotary_emb
 from lite_paged_infer.model.llama import DecoderCausalLM
 
 
@@ -203,6 +207,43 @@ class TestTritonKernels(unittest.TestCase):
         for r_pt, r_ea, r_cg in zip(reqs_pt, reqs_eager, reqs_graph):
             self.assertEqual(r_pt.output_token_ids, r_ea.output_token_ids)
             self.assertEqual(r_ea.output_token_ids, r_cg.output_token_ids)
+
+    def test_triton_fused_swiglu_rope_kv_write_and_inplace_norm(self) -> None:
+        torch.manual_seed(11)
+        x = torch.randn(16, 896, device="cuda", dtype=torch.float16)
+        res = torch.randn(16, 896, device="cuda", dtype=torch.float16)
+        w = torch.randn(896, device="cuda", dtype=torch.float16)
+        n_ref, r_ref = triton_fused_add_rms_norm(x, res, w, 1e-6)
+        res_ip = res.clone()
+        n_ip, r_ip = triton_fused_add_rms_norm_inplace(x, res_ip, w, 1e-6)
+        self.assertEqual(r_ip.data_ptr(), res_ip.data_ptr())
+        self.assertLess((n_ip - n_ref).abs().max().item(), 1e-3)
+        self.assertLess((r_ip - r_ref).abs().max().item(), 1e-3)
+
+        gu = torch.randn(16, 512, device="cuda", dtype=torch.float16)
+        gate, up = gu.chunk(2, dim=-1)
+        silu_ref = torch.nn.functional.silu(gate) * up
+        silu_tr = triton_silu_and_mul(gu)
+        self.assertLess((silu_tr - silu_ref).abs().max().item(), 5e-3)
+
+        num_tok, hq, hkv, hd = 12, 8, 2, 64
+        num_blocks, blk_sz = 16, 16
+        qkv = torch.randn(num_tok, (hq + 2 * hkv) * hd, device="cuda", dtype=torch.float16)
+        ang = torch.randn(num_tok, hd, device="cuda")
+        cos = ang.cos().half()
+        sin = ang.sin().half()
+        slots = torch.randperm(num_blocks * blk_sz, device="cuda", dtype=torch.long)[:num_tok]
+        kc = torch.zeros(num_blocks, blk_sz, hkv, hd, device="cuda", dtype=torch.float16)
+        vc = torch.zeros(num_blocks, blk_sz, hkv, hd, device="cuda", dtype=torch.float16)
+        q_tr = triton_fused_qkv_rope_and_kv_write(qkv, cos, sin, slots, kc, vc, hq, hkv, hd)
+
+        qv = qkv[:, : hq * hd].view(num_tok, hq, hd)
+        kv = qkv[:, hq * hd : (hq + hkv) * hd].view(num_tok, hkv, hd)
+        vv = qkv[:, (hq + hkv) * hd :].view(num_tok, hkv, hd)
+        q_ref, k_ref = apply_rotary_emb(qv, kv, cos, sin)
+        self.assertLess((q_tr - q_ref).abs().max().item(), 5e-3)
+        self.assertLess((kc.view(-1, hkv, hd)[slots] - k_ref).abs().max().item(), 5e-3)
+        self.assertLess((vc.view(-1, hkv, hd)[slots] - vv).abs().max().item(), 1e-4)
 
 
 if __name__ == "__main__":

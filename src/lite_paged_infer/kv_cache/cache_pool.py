@@ -1,29 +1,76 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import math
 
 import torch
 import torch.nn.functional as F
 
+from lite_paged_infer.kernels import (
+    TRITON_AVAILABLE,
+    triton_paged_decode_attention,
+    triton_paged_prefill_attention,
+)
 from lite_paged_infer.model.config import ModelConfig
 
 
+_HADAMARD_CACHE: dict[tuple[int, str, torch.dtype], torch.Tensor] = {}
+
+
+def get_hadamard_matrix(
+    head_dim: int, device: torch.device, dtype: torch.dtype
+) -> torch.Tensor:
+    """Build or fetch cached normalized Walsh-Hadamard matrix H (H @ H.T = I) for head_dim."""
+    key = (head_dim, str(device), dtype)
+    cached = _HADAMARD_CACHE.get(key)
+    if cached is not None:
+        return cached
+    if head_dim <= 0 or (head_dim & (head_dim - 1)) != 0:
+        mat = torch.eye(head_dim, device=device, dtype=dtype)
+        _HADAMARD_CACHE[key] = mat
+        return mat
+    h = torch.tensor([[1.0]], device=device, dtype=torch.float32)
+    while h.shape[0] < head_dim:
+        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+    mat = (h / math.sqrt(head_dim)).to(dtype=dtype).contiguous()
+    _HADAMARD_CACHE[key] = mat
+    return mat
+
+
 def quantize_kv_int8(
-    x: torch.Tensor, scale_dtype: torch.dtype = torch.float16
+    x: torch.Tensor,
+    scale_dtype: torch.dtype = torch.float16,
+    group_size: int | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Symmetric per-token-per-head INT8 quantization for KV tensors [..., H_kv, D]."""
+    """Symmetric per-token-per-head or group-wise INT8 quantization for KV [..., H_kv, D]."""
     x_f32 = x.to(torch.float32)
-    max_abs = x_f32.abs().amax(dim=-1, keepdim=True)
+    if group_size is None or group_size >= x.shape[-1]:
+        max_abs = x_f32.abs().amax(dim=-1, keepdim=True)
+        scales = (max_abs / 127.0).clamp_min(1e-8)
+        q = torch.clamp(torch.round(x_f32 / scales), -127.0, 127.0).to(torch.int8)
+        return q, scales.squeeze(-1).to(scale_dtype)
+
+    head_dim = x.shape[-1]
+    if head_dim % group_size != 0:
+        raise ValueError(f"head_dim={head_dim} must be divisible by group_size={group_size}")
+    num_groups = head_dim // group_size
+    x_g = x_f32.view(*x.shape[:-1], num_groups, group_size)
+    max_abs = x_g.abs().amax(dim=-1, keepdim=True)
     scales = (max_abs / 127.0).clamp_min(1e-8)
-    q = torch.clamp(torch.round(x_f32 / scales), -127.0, 127.0).to(torch.int8)
+    q = torch.clamp(torch.round(x_g / scales), -127.0, 127.0).to(torch.int8).view(x.shape)
     return q, scales.squeeze(-1).to(scale_dtype)
 
 
 def dequantize_kv_int8(
     q: torch.Tensor, scales: torch.Tensor, out_dtype: torch.dtype
 ) -> torch.Tensor:
-    """Dequantize INT8 KV tensor [..., H_kv, D] using scales [..., H_kv]."""
-    return (q.to(torch.float32) * scales.to(torch.float32).unsqueeze(-1)).to(out_dtype)
+    """Dequantize INT8 KV tensor [..., H_kv, D] from per-head or group-wise scales."""
+    if scales.ndim == q.ndim - 1:
+        return (q.to(torch.float32) * scales.to(torch.float32).unsqueeze(-1)).to(out_dtype)
+    num_groups = scales.shape[-1]
+    group_size = q.shape[-1] // num_groups
+    q_g = q.to(torch.float32).view(*q.shape[:-1], num_groups, group_size)
+    return (q_g * scales.to(torch.float32).unsqueeze(-1)).view(q.shape).to(out_dtype)
 
 
 @dataclass
@@ -44,6 +91,7 @@ class PagedBatchMetadata:
     prefill_kv_lens_t: torch.Tensor | None = None
     max_prefill_q_len: int = 0
     max_pos_hint: int | None = None
+    all_decode_sampled: bool = False
 
     @property
     def num_prefill(self) -> int:
@@ -106,8 +154,10 @@ class PagedKVCachePool:
         extra_blocks: int = 0,
     ) -> None:
         assert config.head_dim is not None
-        if kv_quant not in ("none", "int8"):
-            raise ValueError(f"Unsupported kv_quant={kv_quant!r}, expected 'none' or 'int8'")
+        if kv_quant not in ("none", "int8", "int8_had"):
+            raise ValueError(
+                f"Unsupported kv_quant={kv_quant!r}, expected 'none', 'int8', or 'int8_had'"
+            )
 
         self.num_layers = config.num_hidden_layers
         self.num_blocks = num_blocks
@@ -119,9 +169,16 @@ class PagedKVCachePool:
         self.device = torch.device(device)
         self.dtype = dtype
         self.kv_quant = kv_quant
+        self.quant_group_size = (
+            16
+            if (kv_quant == "int8_had" and self.head_dim >= 16 and self.head_dim % 16 == 0)
+            else self.head_dim
+        )
+        self.num_scale_groups = self.head_dim // self.quant_group_size
 
         physical_blocks = num_blocks + extra_blocks
-        storage_dtype = torch.int8 if kv_quant == "int8" else dtype
+        is_int8 = kv_quant in ("int8", "int8_had")
+        storage_dtype = torch.int8 if is_int8 else dtype
         shape = (physical_blocks, block_size, self.num_kv_heads, self.head_dim)
         self.k_cache = [
             torch.zeros(shape, device=self.device, dtype=storage_dtype)
@@ -132,8 +189,16 @@ class PagedKVCachePool:
             for _ in range(self.num_layers)
         ]
 
-        if kv_quant == "int8":
-            scale_shape = (physical_blocks, block_size, self.num_kv_heads)
+        if is_int8:
+            if self.num_scale_groups == 1:
+                scale_shape: tuple[int, ...] = (physical_blocks, block_size, self.num_kv_heads)
+            else:
+                scale_shape = (
+                    physical_blocks,
+                    block_size,
+                    self.num_kv_heads,
+                    self.num_scale_groups,
+                )
             self.k_scales: list[torch.Tensor] | None = [
                 torch.ones(scale_shape, device=self.device, dtype=dtype)
                 for _ in range(self.num_layers)
@@ -158,14 +223,23 @@ class PagedKVCachePool:
             return
         k_flat = self.k_cache[layer_idx].view(-1, self.num_kv_heads, self.head_dim)
         v_flat = self.v_cache[layer_idx].view(-1, self.num_kv_heads, self.head_dim)
-        if self.kv_quant == "int8":
+        if self.kv_quant in ("int8", "int8_had"):
             assert self.k_scales is not None and self.v_scales is not None
-            k_q, k_s = quantize_kv_int8(k, scale_dtype=self.dtype)
-            v_q, v_s = quantize_kv_int8(v, scale_dtype=self.dtype)
+            g_sz = self.quant_group_size if self.num_scale_groups > 1 else None
+            k_q, k_s = quantize_kv_int8(k, scale_dtype=self.dtype, group_size=g_sz)
+            v_q, v_s = quantize_kv_int8(v, scale_dtype=self.dtype, group_size=g_sz)
             k_flat[slot_mapping] = k_q
             v_flat[slot_mapping] = v_q
-            self.k_scales[layer_idx].view(-1, self.num_kv_heads)[slot_mapping] = k_s
-            self.v_scales[layer_idx].view(-1, self.num_kv_heads)[slot_mapping] = v_s
+            if self.num_scale_groups == 1:
+                self.k_scales[layer_idx].view(-1, self.num_kv_heads)[slot_mapping] = k_s
+                self.v_scales[layer_idx].view(-1, self.num_kv_heads)[slot_mapping] = v_s
+            else:
+                self.k_scales[layer_idx].view(-1, self.num_kv_heads, self.num_scale_groups)[
+                    slot_mapping
+                ] = k_s
+                self.v_scales[layer_idx].view(-1, self.num_kv_heads, self.num_scale_groups)[
+                    slot_mapping
+                ] = v_s
         else:
             k_flat[slot_mapping] = k
             v_flat[slot_mapping] = v
@@ -283,8 +357,13 @@ def _paged_prefill_attention(
         k_seq = k_cache[blk_ids].reshape(-1, num_kv_heads, head_dim)[:kv_len]
         v_seq = v_cache[blk_ids].reshape(-1, num_kv_heads, head_dim)[:kv_len]
         if k_scales is not None and v_scales is not None:
-            ks_seq = k_scales[blk_ids].reshape(-1, num_kv_heads)[:kv_len]
-            vs_seq = v_scales[blk_ids].reshape(-1, num_kv_heads)[:kv_len]
+            if k_scales.ndim == 3:
+                ks_seq = k_scales[blk_ids].reshape(-1, num_kv_heads)[:kv_len]
+                vs_seq = v_scales[blk_ids].reshape(-1, num_kv_heads)[:kv_len]
+            else:
+                ng = k_scales.shape[-1]
+                ks_seq = k_scales[blk_ids].reshape(-1, num_kv_heads, ng)[:kv_len]
+                vs_seq = v_scales[blk_ids].reshape(-1, num_kv_heads, ng)[:kv_len]
             k_seq = dequantize_kv_int8(k_seq, ks_seq, q_prefill.dtype)
             v_seq = dequantize_kv_int8(v_seq, vs_seq, q_prefill.dtype)
 
@@ -330,8 +409,13 @@ def _paged_decode_attention(
     k_gathered = k_cache[decode_block_tables].reshape(num_decode, max_kv_len, num_kv_heads, head_dim)
     v_gathered = v_cache[decode_block_tables].reshape(num_decode, max_kv_len, num_kv_heads, head_dim)
     if k_scales is not None and v_scales is not None:
-        ks_gathered = k_scales[decode_block_tables].reshape(num_decode, max_kv_len, num_kv_heads)
-        vs_gathered = v_scales[decode_block_tables].reshape(num_decode, max_kv_len, num_kv_heads)
+        if k_scales.ndim == 3:
+            ks_gathered = k_scales[decode_block_tables].reshape(num_decode, max_kv_len, num_kv_heads)
+            vs_gathered = v_scales[decode_block_tables].reshape(num_decode, max_kv_len, num_kv_heads)
+        else:
+            ng = k_scales.shape[-1]
+            ks_gathered = k_scales[decode_block_tables].reshape(num_decode, max_kv_len, num_kv_heads, ng)
+            vs_gathered = v_scales[decode_block_tables].reshape(num_decode, max_kv_len, num_kv_heads, ng)
         k_gathered = dequantize_kv_int8(k_gathered, ks_gathered, q_decode.dtype)
         v_gathered = dequantize_kv_int8(v_gathered, vs_gathered, q_decode.dtype)
 
@@ -368,11 +452,7 @@ def paged_attention_varlen(
 
     if batch_meta.num_prefill > 0:
         block_size = k_cache.shape[1]
-        if use_triton and block_size >= 16 and (block_size & (block_size - 1) == 0):
-            from lite_paged_infer.kernels.triton_paged_attention import (
-                triton_paged_prefill_attention,
-            )
-
+        if use_triton and TRITON_AVAILABLE and block_size >= 16 and (block_size & (block_size - 1) == 0):
             batch_meta.ensure_prefill_tensors()
             assert batch_meta.prefill_q_starts_t is not None
             assert batch_meta.prefill_q_lens_t is not None
@@ -411,11 +491,7 @@ def paged_attention_varlen(
             )
 
     if batch_meta.num_decode > 0:
-        if use_triton:
-            from lite_paged_infer.kernels.triton_paged_attention import (
-                triton_paged_decode_attention,
-            )
-
+        if use_triton and TRITON_AVAILABLE:
             outputs.append(
                 triton_paged_decode_attention(
                     q_decode=q[total_prefill_tokens:],

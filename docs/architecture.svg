@@ -48,9 +48,9 @@
   <!-- RMSNorm box -->
   <rect x="316" y="102" width="352" height="44" rx="6" fill="#ffffff" stroke="#059669" stroke-width="1.2"/>
   <rect x="324" y="110" width="84" height="18" rx="4" fill="#059669"/>
-  <text x="331" y="123" class="badge">TRITON KERNEL</text>
-  <text x="418" y="123" class="sub">Fused Residual + RMSNorm</text>
-  <text x="324" y="139" class="mono">Single-pass SRAM fp32 variance + KV write_tokens scatter</text>
+  <text x="331" y="123" class="badge">TRITON FUSED</text>
+  <text x="418" y="123" class="sub">Norm, QKV RoPE+KV &amp; SwiGLU</text>
+  <text x="324" y="139" class="mono">In-place Add+RMSNorm | Packed QKV/GateUp | RoPE+KV-Write</text>
 
   <!-- Split Attention Paths -->
   <rect x="316" y="158" width="170" height="132" rx="6" fill="#ffffff" stroke="#0284c7" stroke-width="1.3"/>
@@ -70,13 +70,13 @@
   <text x="506" y="217" class="mono">- Shares KV across G q</text>
   <text x="506" y="233" class="mono">- Split-K FlashDecode</text>
   <text x="506" y="249" class="mono">- Online LSE merge</text>
-  <text x="506" y="265" class="mono">- Bucketed CUDA Graphs</text>
-  <text x="506" y="281" class="mono">  [1,2,4,8,12,16,24,32]</text>
+  <text x="506" y="265" class="mono">- Pinned CUDA Graphs</text>
+  <text x="506" y="281" class="mono">  [1,2,4,6,8,12,16,24..]</text>
 
   <!-- Logit & Sampler -->
   <rect x="316" y="302" width="352" height="44" rx="6" fill="#ffffff" stroke="#64748b" stroke-width="1.2"/>
-  <text x="328" y="321" class="sub">Selective Logits &amp; Sampling (sample_indices only)</text>
-  <text x="328" y="337" class="mono">Greedy (temp=0) or Top-K / Top-P multinomial -&gt; token append / free</text>
+  <text x="328" y="321" class="sub">Selective Logits &amp; In-Graph Argmax / Top-P</text>
+  <text x="328" y="337" class="mono">Contiguous decode fast path -&gt; in-graph argmax or Top-P -&gt; free</text>
 
   <!-- Column 3: Physical GPU Memory Pool -->
   <rect x="716" y="64" width="240" height="296" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
@@ -84,11 +84,11 @@
   <text x="730" y="108" class="mono">[num_blocks+1, B_blk, H_kv, D]</text>
 
   <rect x="730" y="122" width="212" height="90" rx="6" fill="#ffffff" stroke="#f59e0b" stroke-width="1"/>
-  <text x="740" y="140" class="sub">Dual Precision Backing</text>
+  <text x="740" y="140" class="sub">FP16 / INT8 / INT8-Had</text>
   <text x="740" y="158" class="mono">FP16: ~5.2x less waste vs</text>
   <text x="740" y="174" class="mono">      contiguous static pool</text>
-  <text x="740" y="190" class="mono">INT8: absmax per-(tok,head)</text>
-  <text x="740" y="204" class="mono">      0.52x KV VRAM footprint</text>
+  <text x="740" y="190" class="mono">INT8-Had: FWHT + g16 scale</text>
+  <text x="740" y="204" class="mono">      0.56x KV VRAM (-65% PPL d)</text>
 
   <rect x="730" y="224" width="212" height="72" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1"/>
   <text x="740" y="242" class="sub">Scratch Sink Block [N]</text>

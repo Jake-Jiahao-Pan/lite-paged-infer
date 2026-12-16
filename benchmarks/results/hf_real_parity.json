@@ -198,7 +198,7 @@
       "prompt": "用两句话简明解释为什么连续批处理（Continuous Batching）能降低大模型推理延迟。",
       "prompt_len_tokens": 51,
       "generated_len_tokens": 35,
-      "step0_max_logit_diff": 0.0,
+      "step0_max_logit_diff": 0.035156,
       "exact_token_match_all_engines": true,
       "generated_text": "连续批处理（Continuous Batching）通过将模型推理任务分解为多个小批次处理，可以显著减少模型推理的延迟，提高模型的实时性能。",
       "hf_token_ids": [

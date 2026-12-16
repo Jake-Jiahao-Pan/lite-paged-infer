@@ -73,16 +73,13 @@ def evaluate_autoregressive_ppl(
     prefix_warmup: int = 32,
     use_triton: bool = True,
 ) -> dict:
-    """Evaluate teacher-forced autoregressive PPL step-by-step through FP16 vs INT8 KV cache."""
+    """Evaluate teacher-forced autoregressive PPL step-by-step across FP16, INT8, and INT8-Had KV."""
     num_seqs = len(token_stream) // seq_len
     if num_seqs == 0:
         raise ValueError("token_stream shorter than seq_len")
 
     results: dict[str, dict] = {}
-    cos_sims: list[float] = []
-    kl_divs: list[float] = []
-
-    for kv_quant in ("none", "int8"):
+    for kv_quant in ("none", "int8", "int8_had"):
         nll_sum = 0.0
         n_tokens = 0
         logits_cache: list[torch.Tensor] = []
@@ -101,7 +98,6 @@ def evaluate_autoregressive_ppl(
             bm = BlockManager(num_blocks=num_blocks, block_size=16, enable_prefix_caching=False)
             bm.allocate_sequence("eval", seq)
 
-            # Prefill [0 .. prefix_warmup - 1]
             slots_p = bm.prepare_slots("eval", seq, prefix_warmup)
             inp_p = torch.tensor(seq[:prefix_warmup], device="cuda", dtype=torch.long)
             pos_p = torch.arange(prefix_warmup, device="cuda", dtype=torch.long)
@@ -149,23 +145,38 @@ def evaluate_autoregressive_ppl(
             "_seq0_logits": logits_cache,
         }
 
-    for l_fp, l_i8 in zip(results["none"]["_seq0_logits"], results["int8"]["_seq0_logits"]):
-        cos_sims.append(float(F.cosine_similarity(l_fp.float(), l_i8.float(), dim=-1).item()))
-        p_fp = F.softmax(l_fp.float(), dim=-1).clamp_min(1e-9)
-        p_i8 = F.softmax(l_i8.float(), dim=-1).clamp_min(1e-9)
-        kl_divs.append(float((p_fp * (p_fp.log() - p_i8.log())).sum().item()))
+    def _dist_metrics(ref_logits: list[torch.Tensor], cand_logits: list[torch.Tensor]) -> tuple[float, float]:
+        cos_s: list[float] = []
+        kls: list[float] = []
+        for l_fp, l_q in zip(ref_logits, cand_logits):
+            cos_s.append(float(F.cosine_similarity(l_fp.float(), l_q.float(), dim=-1).item()))
+            p_fp = F.softmax(l_fp.float(), dim=-1).clamp_min(1e-9)
+            p_q = F.softmax(l_q.float(), dim=-1).clamp_min(1e-9)
+            kls.append(float((p_fp * (p_fp.log() - p_q.log())).sum().item()))
+        return round(sum(cos_s) / len(cos_s), 6), round(sum(kls) / len(kls), 6)
 
-    results["none"].pop("_seq0_logits")
-    results["int8"].pop("_seq0_logits")
+    i8_cos, i8_kl = _dist_metrics(results["none"]["_seq0_logits"], results["int8"]["_seq0_logits"])
+    had_cos, had_kl = _dist_metrics(results["none"]["_seq0_logits"], results["int8_had"]["_seq0_logits"])
+
+    for k in ("none", "int8", "int8_had"):
+        results[k].pop("_seq0_logits")
+
     return {
         "fp16_kv": results["none"],
         "int8_kv": results["int8"],
+        "int8_had_kv": results["int8_had"],
         "ppl_delta": round(results["int8"]["perplexity"] - results["none"]["perplexity"], 4),
         "ppl_relative_change_pct": round(
             (results["int8"]["perplexity"] / results["none"]["perplexity"] - 1.0) * 100.0, 3
         ),
-        "mean_logit_cosine_similarity": round(sum(cos_sims) / len(cos_sims), 6),
-        "mean_kl_divergence": round(sum(kl_divs) / len(kl_divs), 6),
+        "mean_logit_cosine_similarity": i8_cos,
+        "mean_kl_divergence": i8_kl,
+        "had_ppl_delta": round(results["int8_had"]["perplexity"] - results["none"]["perplexity"], 4),
+        "had_ppl_relative_change_pct": round(
+            (results["int8_had"]["perplexity"] / results["none"]["perplexity"] - 1.0) * 100.0, 3
+        ),
+        "had_mean_logit_cosine_similarity": had_cos,
+        "had_mean_kl_divergence": had_kl,
     }
 
 
@@ -210,19 +221,42 @@ def evaluate_100_step_generation(model, tokenizer, use_triton: bool = True) -> l
             use_flash_decoding=True,
         ).generate([req_int8])
 
+        req_had = GenerationRequest(
+            f"gen100_had_{idx}",
+            list(prompt_ids),
+            SamplingParams(max_new_tokens=100, temperature=0.0, ignore_eos=True),
+        )
+        m_had = PagedLLMEngine(
+            model,
+            num_blocks=64,
+            block_size=16,
+            kv_dtype=torch.float16,
+            kv_quant="int8_had",
+            use_triton=use_triton,
+            use_flash_decoding=True,
+        ).generate([req_had])
+
         matches = sum(a == b for a, b in zip(req_fp16.output_token_ids, req_int8.output_token_ids))
         first_diff = next(
             (i for i, (a, b) in enumerate(zip(req_fp16.output_token_ids, req_int8.output_token_ids)) if a != b),
             None,
         )
+        had_matches = sum(a == b for a, b in zip(req_fp16.output_token_ids, req_had.output_token_ids))
+        had_first_diff = next(
+            (i for i, (a, b) in enumerate(zip(req_fp16.output_token_ids, req_had.output_token_ids)) if a != b),
+            None,
+        )
         text_fp16 = tokenizer.decode(req_fp16.output_token_ids, skip_special_tokens=True)
         text_int8 = tokenizer.decode(req_int8.output_token_ids, skip_special_tokens=True)
+        text_had = tokenizer.decode(req_had.output_token_ids, skip_special_tokens=True)
 
         print(f"\n=== 100-Step Real Generation Prompt {idx + 1} ===", flush=True)
-        print(f"Token Agreement (100 steps): {matches}/100 ({matches:.1f}%), first_diff_step={first_diff}", flush=True)
-        print(f"KV Pool MB (FP16 vs INT8)  : {m_fp.kv_pool_allocated_mb:.2f} MB vs {m_i8.kv_pool_allocated_mb:.2f} MB", flush=True)
-        print(f"[FP16 Output] : {text_fp16[:220]}...", flush=True)
-        print(f"[INT8 Output] : {text_int8[:220]}...", flush=True)
+        print(f"INT8 Token Agreement     : {matches}/100 (first_diff={first_diff})", flush=True)
+        print(f"INT8-Had Token Agreement : {had_matches}/100 (first_diff={had_first_diff})", flush=True)
+        print(
+            f"KV Pool MB (FP16/I8/Had) : {m_fp.kv_pool_allocated_mb:.2f} / {m_i8.kv_pool_allocated_mb:.2f} / {m_had.kv_pool_allocated_mb:.2f} MB",
+            flush=True,
+        )
 
         records.append(
             {
@@ -230,10 +264,14 @@ def evaluate_100_step_generation(model, tokenizer, use_triton: bool = True) -> l
                 "steps": 100,
                 "exact_token_matches": matches,
                 "first_divergent_step": first_diff,
+                "had_exact_token_matches": had_matches,
+                "had_first_divergent_step": had_first_diff,
                 "fp16_kv_pool_mb": round(m_fp.kv_pool_allocated_mb, 2),
                 "int8_kv_pool_mb": round(m_i8.kv_pool_allocated_mb, 2),
+                "int8_had_kv_pool_mb": round(m_had.kv_pool_allocated_mb, 2),
                 "fp16_text": text_fp16,
                 "int8_text": text_int8,
+                "int8_had_text": text_had,
             }
         )
     return records
@@ -245,63 +283,68 @@ def plot_real_eval(payload: dict, out_path: Path) -> None:
     import matplotlib.pyplot as plt
 
     plt.style.use("seaborn-v0_8-whitegrid")
-    fig, axes = plt.subplots(1, 2, figsize=(12.2, 4.6), dpi=180)
+    fig, axes = plt.subplots(1, 2, figsize=(13.2, 4.8), dpi=180)
 
     ppl = payload["perplexity_eval"]
     fp_ppl = ppl["fp16_kv"]["perplexity"]
     i8_ppl = ppl["int8_kv"]["perplexity"]
+    had_ppl = ppl["int8_had_kv"]["perplexity"]
 
+    ppls = [fp_ppl, i8_ppl, had_ppl]
     bars1 = axes[0].bar(
-        ["FP16 KV Cache", "INT8 KV Cache\n(Triton Dequant)"],
-        [fp_ppl, i8_ppl],
-        color=["#386cb0", "#e7298a"],
-        width=0.48,
+        ["FP16 KV", "INT8\n(per-head)", "INT8-Had\n(Hadamard+g16)"],
+        ppls,
+        color=["#386cb0", "#e7298a", "#1b9e77"],
+        width=0.52,
         edgecolor="#222222",
         linewidth=0.7,
     )
-    axes[0].set_ylim(0, max(fp_ppl, i8_ppl) * 1.25)
+    axes[0].set_ylim(0, max(ppls) * 1.25)
     axes[0].set_ylabel("Autoregressive Perplexity (Lower is Better)")
     axes[0].set_title(
         f"Real Qwen2.5-0.5B-Instruct ({payload['dataset']})\n"
-        f"PPL Delta={ppl['ppl_delta']:+.4f} ({ppl['ppl_relative_change_pct']:+.2f}%), "
-        f"Cosine={ppl['mean_logit_cosine_similarity']:.5f}"
+        f"INT8={ppl['ppl_delta']:+.2f} ({ppl['ppl_relative_change_pct']:+.2f}%) | "
+        f"INT8-Had={ppl['had_ppl_delta']:+.2f} ({ppl['had_ppl_relative_change_pct']:+.2f}%)"
     )
-    for bar, val in zip(bars1, [fp_ppl, i8_ppl]):
+    for bar, val in zip(bars1, ppls):
         axes[0].text(
             bar.get_x() + bar.get_width() / 2.0,
-            val + max(fp_ppl, i8_ppl) * 0.02,
+            val + max(ppls) * 0.02,
             f"{val:.3f}",
             ha="center",
             va="bottom",
-            fontsize=10.0,
+            fontsize=9.5,
             fontweight="bold",
         )
 
     gens = payload["generation_100_steps"]
     fp_mb = gens[0]["fp16_kv_pool_mb"]
     i8_mb = gens[0]["int8_kv_pool_mb"]
+    had_mb = gens[0]["int8_had_kv_pool_mb"]
+    mbs = [fp_mb, i8_mb, had_mb]
     bars2 = axes[1].bar(
-        ["FP16 KV Pool (64 blks)", "INT8 KV Pool (64 blks)"],
-        [fp_mb, i8_mb],
-        color=["#386cb0", "#1b9e77"],
-        width=0.48,
+        ["FP16 Pool", "INT8 Pool", "INT8-Had Pool"],
+        mbs,
+        color=["#386cb0", "#66a61e", "#1b9e77"],
+        width=0.52,
         edgecolor="#222222",
         linewidth=0.7,
     )
-    axes[1].set_ylim(0, max(fp_mb, i8_mb) * 1.25)
-    axes[1].set_ylabel("Allocated KV Cache Pool (MB)")
+    axes[1].set_ylim(0, max(mbs) * 1.25)
+    axes[1].set_ylabel("Allocated KV Cache Pool (64 blks, MB)")
     axes[1].set_title(
         f"64-Block KV Footprint & 100-Step Greedy Match\n"
-        f"EN Match={gens[0]['exact_token_matches']}/100, ZH Match={gens[1]['exact_token_matches']}/100"
+        f"INT8 EN/ZH={gens[0]['exact_token_matches']}/{gens[1]['exact_token_matches']} | "
+        f"INT8-Had EN/ZH={gens[0]['had_exact_token_matches']}/{gens[1]['had_exact_token_matches']}"
     )
-    for bar, val in zip(bars2, [fp_mb, i8_mb]):
+    for bar, val in zip(bars2, mbs):
         axes[1].text(
             bar.get_x() + bar.get_width() / 2.0,
-            val + max(fp_mb, i8_mb) * 0.02,
+            val + max(mbs) * 0.02,
             f"{val:.2f} MB",
             ha="center",
             va="bottom",
-            fontsize=10.0,
+            fontsize=9.5,
             fontweight="bold",
         )
 
