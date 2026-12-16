@@ -249,6 +249,88 @@ class DecoderModel(nn.Module):
             return normed
         return self.norm(residual + hidden_states)
 
+    def forward_piecewise_head(
+        self,
+        input_ids: torch.Tensor,
+        position_ids: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        paged_pool: PagedKVCachePool,
+        max_pos_hint: int,
+        out_q: torch.Tensor,
+        out_residual: torch.Tensor,
+        out_cos: torch.Tensor,
+        out_sin: torch.Tensor,
+    ) -> None:
+        """Piecewise CUDA Graph head segment: Embed + RoPE + Layer-0 Norm + QKV/RoPE/KVWrite."""
+        hidden = self.embed_tokens(input_ids)
+        out_residual.copy_(hidden)
+        cos, sin = self.rotary_emb.get_cos_sin(
+            position_ids, max_pos_hint=max_pos_hint, dtype=hidden.dtype
+        )
+        out_cos.copy_(cos)
+        out_sin.copy_(sin)
+        layer0 = self.layers[0]
+        normed = layer0.input_layernorm(out_residual, use_triton=True)
+        layer0.self_attn.project_qkv_rope_write_triton(
+            normed, out_cos, out_sin, paged_pool, slot_mapping, out_q=out_q
+        )
+
+    def forward_piecewise_mid(
+        self,
+        layer_idx: int,
+        attn_out: torch.Tensor,
+        residual: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        slot_mapping: torch.Tensor,
+        paged_pool: PagedKVCachePool,
+        out_q: torch.Tensor,
+    ) -> None:
+        """Piecewise CUDA Graph mid segment: Layer i post-attn + Layer i+1 pre-attn."""
+        cur = self.layers[layer_idx]
+        nxt = self.layers[layer_idx + 1]
+        attn_proj = cur.self_attn.o_proj(attn_out.reshape(attn_out.shape[0], cur.self_attn.q_dim))
+        mlp_in, _ = triton_fused_add_rms_norm_inplace(
+            attn_proj,
+            residual,
+            cur.post_attention_layernorm.weight,
+            cur.post_attention_layernorm.eps,
+        )
+        mlp_out = cur.mlp(mlp_in, use_triton=True)
+        nxt_normed, _ = triton_fused_add_rms_norm_inplace(
+            mlp_out,
+            residual,
+            nxt.input_layernorm.weight,
+            nxt.input_layernorm.eps,
+        )
+        nxt.self_attn.project_qkv_rope_write_triton(
+            nxt_normed, cos, sin, paged_pool, slot_mapping, out_q=out_q
+        )
+
+    def forward_piecewise_tail(
+        self,
+        attn_out: torch.Tensor,
+        residual: torch.Tensor,
+        out_hidden: torch.Tensor,
+    ) -> None:
+        """Piecewise CUDA Graph tail segment: Final layer post-attn + final RMSNorm."""
+        last = self.layers[-1]
+        attn_proj = last.self_attn.o_proj(attn_out.reshape(attn_out.shape[0], last.self_attn.q_dim))
+        mlp_in, _ = triton_fused_add_rms_norm_inplace(
+            attn_proj,
+            residual,
+            last.post_attention_layernorm.weight,
+            last.post_attention_layernorm.eps,
+        )
+        mlp_out = last.mlp(mlp_in, use_triton=True)
+        final_normed, _ = triton_fused_add_rms_norm_inplace(
+            mlp_out,
+            residual,
+            self.norm.weight,
+            self.norm.eps,
+        )
+        out_hidden.copy_(final_normed)
+
 
 class DecoderCausalLM(nn.Module):
     """Causal Language Model wrapper with tied/untied LM head and multi-backend execution."""

@@ -5,56 +5,56 @@
     {
       "num_tokens": 1,
       "hidden_size": 1536,
-      "pytorch_us": 28.88,
-      "triton_us": 6.33,
-      "speedup": 4.56,
-      "pytorch_gb_s": 0.43,
-      "triton_gb_s": 1.94
+      "pytorch_us": 29.87,
+      "triton_us": 6.39,
+      "speedup": 4.67,
+      "pytorch_gb_s": 0.41,
+      "triton_gb_s": 1.92
     },
     {
       "num_tokens": 8,
       "hidden_size": 1536,
-      "pytorch_us": 29.49,
-      "triton_us": 6.44,
-      "speedup": 4.58,
-      "pytorch_gb_s": 3.33,
-      "triton_gb_s": 15.27
+      "pytorch_us": 29.75,
+      "triton_us": 6.33,
+      "speedup": 4.7,
+      "pytorch_gb_s": 3.3,
+      "triton_gb_s": 15.52
     },
     {
       "num_tokens": 32,
       "hidden_size": 1536,
-      "pytorch_us": 31.51,
-      "triton_us": 7.28,
+      "pytorch_us": 33.01,
+      "triton_us": 7.63,
       "speedup": 4.33,
-      "pytorch_gb_s": 12.48,
-      "triton_gb_s": 53.99
+      "pytorch_gb_s": 11.91,
+      "triton_gb_s": 51.56
     },
     {
       "num_tokens": 128,
       "hidden_size": 1536,
-      "pytorch_us": 43.21,
-      "triton_us": 11.82,
-      "speedup": 3.66,
-      "pytorch_gb_s": 36.4,
-      "triton_gb_s": 133.11
+      "pytorch_us": 44.64,
+      "triton_us": 12.03,
+      "speedup": 3.71,
+      "pytorch_gb_s": 35.23,
+      "triton_gb_s": 130.78
     },
     {
       "num_tokens": 512,
       "hidden_size": 1536,
-      "pytorch_us": 83.4,
-      "triton_us": 31.96,
-      "speedup": 2.61,
-      "pytorch_gb_s": 75.44,
-      "triton_gb_s": 196.87
+      "pytorch_us": 84.49,
+      "triton_us": 32.18,
+      "speedup": 2.63,
+      "pytorch_gb_s": 74.46,
+      "triton_gb_s": 195.51
     },
     {
       "num_tokens": 1024,
       "hidden_size": 1536,
-      "pytorch_us": 134.44,
-      "triton_us": 62.99,
-      "speedup": 2.13,
-      "pytorch_gb_s": 93.59,
-      "triton_gb_s": 199.77
+      "pytorch_us": 134.98,
+      "triton_us": 62.75,
+      "speedup": 2.15,
+      "pytorch_gb_s": 93.22,
+      "triton_gb_s": 200.53
     }
   ],
   "paged_prefill_kernel": [
@@ -62,67 +62,67 @@
       "batch_size": 4,
       "q_len": 128,
       "prefix_len": 0,
-      "pytorch_ms": 0.1954,
-      "triton_ms": 0.0275,
-      "speedup": 7.1
+      "pytorch_ms": 0.1993,
+      "triton_ms": 0.0287,
+      "speedup": 6.96
     },
     {
       "batch_size": 8,
       "q_len": 256,
       "prefix_len": 64,
-      "pytorch_ms": 0.8052,
-      "triton_ms": 0.1265,
-      "speedup": 6.36
+      "pytorch_ms": 1.3794,
+      "triton_ms": 0.1268,
+      "speedup": 10.88
     },
     {
       "batch_size": 16,
       "q_len": 256,
       "prefix_len": 128,
-      "pytorch_ms": 3.7267,
-      "triton_ms": 0.2952,
-      "speedup": 12.62
+      "pytorch_ms": 1.9909,
+      "triton_ms": 0.2939,
+      "speedup": 6.77
     },
     {
       "batch_size": 16,
       "q_len": 512,
       "prefix_len": 128,
-      "pytorch_ms": 1.9757,
-      "triton_ms": 0.8018,
-      "speedup": 2.46
+      "pytorch_ms": 8.3798,
+      "triton_ms": 0.7968,
+      "speedup": 10.52
     }
   ],
   "paged_decode_kernel": [
     {
       "batch_size": 8,
       "ctx_len": 256,
-      "pytorch_ms": 0.1504,
-      "triton_ms": 0.0194,
-      "speedup": 7.77,
+      "pytorch_ms": 0.1562,
+      "triton_ms": 0.0195,
+      "speedup": 8.01,
       "pytorch_workspace_mb": 12.75,
       "triton_workspace_mb": 0.07
     },
     {
       "batch_size": 16,
       "ctx_len": 512,
-      "pytorch_ms": 0.2596,
-      "triton_ms": 0.0347,
-      "speedup": 7.48,
+      "pytorch_ms": 0.266,
+      "triton_ms": 0.0353,
+      "speedup": 7.53,
       "pytorch_workspace_mb": 18.48,
       "triton_workspace_mb": 0.14
     },
     {
       "batch_size": 16,
       "ctx_len": 1024,
-      "pytorch_ms": 0.5784,
-      "triton_ms": 0.0576,
-      "speedup": 10.04,
+      "pytorch_ms": 0.5794,
+      "triton_ms": 0.058,
+      "speedup": 10.0,
       "pytorch_workspace_mb": 36.93,
       "triton_workspace_mb": 0.14
     },
     {
       "batch_size": 32,
       "ctx_len": 1024,
-      "pytorch_ms": 1.5275,
+      "pytorch_ms": 1.5276,
       "triton_ms": 0.0991,
       "speedup": 15.41,
       "pytorch_workspace_mb": 73.84,
@@ -131,9 +131,9 @@
     {
       "batch_size": 32,
       "ctx_len": 2048,
-      "pytorch_ms": 3.409,
-      "triton_ms": 0.1881,
-      "speedup": 18.12,
+      "pytorch_ms": 3.4104,
+      "triton_ms": 0.1893,
+      "speedup": 18.01,
       "pytorch_workspace_mb": 147.63,
       "triton_workspace_mb": 0.05
     }
@@ -142,74 +142,74 @@
     {
       "concurrency": 4,
       "backend": "PyTorch",
-      "output_throughput_tok_s": 120.42,
-      "tpot_p50_ms": 25.34,
-      "ttft_p50_ms": 1989.36,
-      "peak_vram_mb": 1457.92
+      "output_throughput_tok_s": 101.13,
+      "tpot_p50_ms": 29.93,
+      "ttft_p50_ms": 2195.55,
+      "peak_vram_mb": 1022.6
     },
     {
       "concurrency": 4,
       "backend": "TritonEager",
-      "output_throughput_tok_s": 239.03,
-      "tpot_p50_ms": 12.37,
-      "ttft_p50_ms": 969.86,
-      "peak_vram_mb": 1454.61
+      "output_throughput_tok_s": 207.53,
+      "tpot_p50_ms": 14.22,
+      "ttft_p50_ms": 1193.38,
+      "peak_vram_mb": 1019.29
     },
     {
       "concurrency": 4,
       "backend": "TritonGraph",
-      "output_throughput_tok_s": 543.24,
-      "tpot_p50_ms": 5.42,
-      "ttft_p50_ms": 438.63,
-      "peak_vram_mb": 1483.21
+      "output_throughput_tok_s": 576.96,
+      "tpot_p50_ms": 5.17,
+      "ttft_p50_ms": 413.33,
+      "peak_vram_mb": 1082.34
     },
     {
       "concurrency": 8,
       "backend": "PyTorch",
-      "output_throughput_tok_s": 221.09,
-      "tpot_p50_ms": 22.04,
-      "ttft_p50_ms": 192.46,
-      "peak_vram_mb": 1528.69
+      "output_throughput_tok_s": 185.62,
+      "tpot_p50_ms": 27.25,
+      "ttft_p50_ms": 312.74,
+      "peak_vram_mb": 1130.9
     },
     {
       "concurrency": 8,
       "backend": "TritonEager",
-      "output_throughput_tok_s": 451.66,
-      "tpot_p50_ms": 10.85,
-      "ttft_p50_ms": 96.97,
-      "peak_vram_mb": 1521.46
+      "output_throughput_tok_s": 354.86,
+      "tpot_p50_ms": 14.87,
+      "ttft_p50_ms": 147.89,
+      "peak_vram_mb": 1123.64
     },
     {
       "concurrency": 8,
       "backend": "TritonGraph",
-      "output_throughput_tok_s": 937.85,
-      "tpot_p50_ms": 5.64,
-      "ttft_p50_ms": 60.08,
-      "peak_vram_mb": 1585.29
+      "output_throughput_tok_s": 945.01,
+      "tpot_p50_ms": 5.26,
+      "ttft_p50_ms": 58.81,
+      "peak_vram_mb": 1238.78
     },
     {
       "concurrency": 16,
       "backend": "PyTorch",
-      "output_throughput_tok_s": 253.49,
-      "tpot_p50_ms": 25.75,
-      "ttft_p50_ms": 61.09,
-      "peak_vram_mb": 1646.34
+      "output_throughput_tok_s": 212.89,
+      "tpot_p50_ms": 30.85,
+      "ttft_p50_ms": 102.67,
+      "peak_vram_mb": 1288.66
     },
     {
       "concurrency": 16,
       "backend": "TritonEager",
-      "output_throughput_tok_s": 502.32,
-      "tpot_p50_ms": 12.6,
-      "ttft_p50_ms": 35.87,
-      "peak_vram_mb": 1633.62
+      "output_throughput_tok_s": 523.5,
+      "tpot_p50_ms": 12.71,
+      "ttft_p50_ms": 36.89,
+      "peak_vram_mb": 1277.26
     },
     {
       "concurrency": 16,
       "backend": "TritonGraph",
-      "output_throughput_tok_s": 1142.55,
-      "tpot_p50_ms": 5.13,
-      "ttft_p50_ms": 35.52,
-      "peak_vram_mb": 1711.79
+      "output_throughput_tok_s": 1259.47,
+      "tpot_p50_ms": 4.76,
+      "ttft_p50_ms": 33.68,
+      "peak_vram_mb": 1400.67
     }
   ]
 }

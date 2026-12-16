@@ -7,7 +7,7 @@
 ## 1. Fused-Projection Decoder Core (`src/lite_paged_infer/model/`)
 - **`RMSNorm`**: Float32 variance accumulation for numerical stability across `fp16`/`bf16`.
 - **`RotaryEmbedding`**: Precomputed `(cos, sin)` tables with cached model-`dtype` views (`_cos_typed`, `_sin_typed`) indexed by arbitrary per-token `position_ids`, eliminating per-layer `.to(dtype)` casts.
-- **`CausalSelfAttention` & `SwiGLU`**: Maintain HuggingFace-compatible `q_proj`/`k_proj`/`v_proj` and `gate_proj`/`up_proj` submodules for `strict=True` loading, with `pack_fused_weights()` packing contiguous `qkv_proj` and `gate_up_proj` matrices (auto-invalidated via `register_load_state_dict_post_hook`) for single-GEMM inference.
+- **`CausalSelfAttention` & `SwiGLU`**: Maintain HuggingFace-compatible `q_proj`/`k_proj`/`v_proj` and `gate_proj`/`up_proj` submodules for `strict=True` loading, with `pack_fused_weights()` packing contiguous `qkv_proj` and `gate_up_proj` matrices and aliasing `nn.Parameter.data` directly to views (eliminating ~478 MB of duplicate weight VRAM while auto-invalidating via `register_load_state_dict_post_hook`).
 
 ## 2. Paged KV Cache & Automatic Prefix Caching (`src/lite_paged_infer/kv_cache/`)
 - **`BlockAllocator`**:
@@ -22,8 +22,8 @@
 - **`triton_fused_add_rms_norm_inplace`**: Fuses residual add + FP32-variance RMSNorm in a single SRAM pass while updating `residual` in-place, removing HBM round-trips and intermediate residual allocations.
 - **`triton_fused_qkv_rope_and_kv_write`**: Rotates Q and K straight out of packed `qkv_proj` `[T, (H_q + 2*H_kv)*D]` tensors and scatters rotated K and V (with optional INT8 quantization) directly into non-contiguous KV pool blocks in a single kernel per layer.
 - **`triton_silu_and_mul`**: Coalesced SwiGLU activation (`silu(gate) * up`) directly over packed `gate_up_proj` outputs.
-- **`triton_paged_prefill_attention` & `triton_paged_decode_attention`**: Tensor Core (`tl.dot`) block-tiled prefill and GQA-grouped decode supporting both 3D per-head and 4D group-wise INT8 scales plus SM-aware Split-K FlashDecoding (`_flash_decode_splitk_stage2`).
-- **Pinned-Staging Bucketed CUDA Graph Replay (`PagedLLMEngine`)**: Uses contiguous pinned host staging (`[4, bucket_size]` scalars + `[bucket_size, max_blocks]` block tables) updated via zero-copy NumPy views and non-blocking H2D DMA, skips `hidden[sample_indices]` via `all_decode_sampled`, and captures `torch.argmax` inside the decode CUDA Graph across buckets `[1, 2, 4, 6, 8, 12, 16, 24, 32, ...]`.
+- **`triton_paged_prefill_attention` & `triton_paged_decode_attention`**: Tensor Core (`tl.dot`) block-tiled prefill and GQA-grouped decode supporting pre-allocated zero-copy `out=` buffers, 3D/4D INT8 scales, and SM-aware Split-K FlashDecoding (`_flash_decode_splitk_stage2`).
+- **Full + Piecewise Pinned CUDA Graph Replay (`PagedLLMEngine`)**: Uses contiguous pinned host staging (`[4, bucket_size]` decode / `[3, T_pad]` piecewise) updated via zero-copy NumPy views and non-blocking H2D DMA, skips `hidden[sample_indices]` via `all_decode_sampled`, captures `torch.argmax` inside decode graphs (`[2, 4, 6, 8, 12, 16, ...]`), and captures `head`/`mid`/`tail` Piecewise graphs (`[64, 128, 256, 384, 512]`) around dynamic attention for mixed prefill+decode batches.
 
 ## 4. Iteration-Level Continuous Batching (`src/lite_paged_infer/engine/`)
 - **`ContinuousBatchScheduler`**:

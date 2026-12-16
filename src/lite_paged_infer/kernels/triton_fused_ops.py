@@ -206,6 +206,7 @@ def triton_fused_qkv_rope_and_kv_write(
     head_dim: int,
     k_scales: torch.Tensor | None = None,
     v_scales: torch.Tensor | None = None,
+    out_q: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Apply RoPE to Q & K in packed [T, (H_q+2*H_kv)*D] and scatter K/V into paged blocks."""
     if not TRITON_AVAILABLE or not qkv.is_cuda:
@@ -215,7 +216,11 @@ def triton_fused_qkv_rope_and_kv_write(
     num_tokens = qkv_2d.shape[0]
     cos_2d = cos.contiguous().view(num_tokens, head_dim)
     sin_2d = sin.contiguous().view(num_tokens, head_dim)
-    q_out = torch.empty((num_tokens, num_q_heads, head_dim), device=qkv.device, dtype=qkv.dtype)
+    q_out = (
+        out_q
+        if out_q is not None
+        else torch.empty((num_tokens, num_q_heads, head_dim), device=qkv.device, dtype=qkv.dtype)
+    )
     if num_tokens == 0:
         return q_out
 

@@ -19,10 +19,10 @@ This roadmap tracks the evolution of `lite-paged-infer` from a pure PyTorch page
 - [x] **Real `Qwen2.5-0.5B-Instruct` Verification & External Baselines**:
   - 100% EN/ZH token-for-token match vs HF `transformers` (`hf_real_parity.json`)
   - Real `wikitext-2-raw-v1` `FP16` vs `INT8` vs `INT8-Had` (Hadamard + `group_size=16`) evaluation (`INT8-Had` reduces PPL delta from `+1.34 / +6.20%` down to `+0.47 / +2.17%` while saving `43.7%` KV VRAM, `real_model_int8_eval.json`)
-  - Isolated 24-request external benchmark after fused QKV/SwiGLU/RoPE+KV-Write, Split-K tuning & pinned-staging CUDA Graphs: **`1289.88 tok/s` (`1.15 s`)** vs HF Batched (`141.33 tok/s`), StaticBatch (`180.31 tok/s`), vLLM Eager (`413.21 tok/s`, ours Eager **`566.56 tok/s`**), and **`vLLM 0.19.0 CUDA Graph` (`1223.36 tok/s`, `1.21 s`)**
+  - Isolated 24-request external benchmark with zero-duplicate weight sharing, fused QKV/SwiGLU/RoPE+KV-Write, Full Decode + Piecewise Mixed CUDA Graphs & pinned staging: **`1370.01 tok/s` (`1.08 s`, `1256.5 MB` peak VRAM)** vs HF Batched (`147.16 tok/s`), StaticBatch (`164.18 tok/s`), vLLM Eager (`304.10 tok/s`, ours Eager **`555.77 tok/s`**), and **`vLLM 0.19.0 CUDA Graph` (`1203.12 tok/s`, `1.23 s`)**
 
 ## Phase 3: Open-Source Contributions & Future Extensions (Active)
 Use the scheduler, KV cache, and Triton kernel experience built in Phases 1–2 to contribute upstream (see [PR_SPRINT_GUIDE.md](PR_SPRINT_GUIDE.md)):
 - **Target 1 (`vllm-project/vllm`)**: `v1/core` KV cache manager edge cases, prefix caching test coverage, and scheduler invariants
 - **Target 2 (`huggingface/transformers`)**: `DynamicCache` / `StaticCache` GQA and RoPE validation fixes
-- **Potential Engine Extensions**: Piecewise CUDA Graphs for mixed prefill+decode steps, INT4 residual/group-wise KV quantization for `7B+` models, and an OpenAI-compatible async HTTP server
+- **Potential Engine Extensions**: Full fused Hadamard Triton kernel (`int8_had` in Piecewise Graphs), INT4 group-wise KV quantization for `7B+` models, and an OpenAI-compatible async HTTP server

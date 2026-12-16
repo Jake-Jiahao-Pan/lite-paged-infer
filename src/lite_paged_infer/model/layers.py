@@ -156,7 +156,13 @@ class SwiGLU(nn.Module):
             and self._gate_up_weight.dtype == w_g.dtype
         ):
             return
-        self._gate_up_weight = torch.cat([w_g, w_u], dim=0).contiguous()
+        inter = w_g.shape[0]
+        fused = torch.cat([w_g, w_u], dim=0).contiguous()
+        self._gate_up_weight = fused
+        # Share storage cleanly so fused single-GEMM inference adds zero duplicate weight VRAM
+        # while keeping state_dict() keys/shapes untouched.
+        self.gate_proj.weight.data = fused[:inter]
+        self.up_proj.weight.data = fused[inter:]
 
     def forward(self, x: torch.Tensor, use_triton: bool = False) -> torch.Tensor:
         if (
@@ -214,14 +220,23 @@ class CausalSelfAttention(nn.Module):
             and self._qkv_weight.dtype == w_q.dtype
         ):
             return
-        self._qkv_weight = torch.cat(
+        fused_w = torch.cat(
             [w_q, self.k_proj.weight.data, self.v_proj.weight.data], dim=0
         ).contiguous()
+        self._qkv_weight = fused_w
+        self.q_proj.weight.data = fused_w[: self.q_dim]
+        self.k_proj.weight.data = fused_w[self.q_dim : self.q_dim + self.kv_dim]
+        self.v_proj.weight.data = fused_w[self.q_dim + self.kv_dim :]
+
         if self.q_proj.bias is not None:
             assert self.k_proj.bias is not None and self.v_proj.bias is not None
-            self._qkv_bias = torch.cat(
+            fused_b = torch.cat(
                 [self.q_proj.bias.data, self.k_proj.bias.data, self.v_proj.bias.data], dim=0
             ).contiguous()
+            self._qkv_bias = fused_b
+            self.q_proj.bias.data = fused_b[: self.q_dim]
+            self.k_proj.bias.data = fused_b[self.q_dim : self.q_dim + self.kv_dim]
+            self.v_proj.bias.data = fused_b[self.q_dim + self.kv_dim :]
         else:
             self._qkv_bias = None
 
@@ -329,6 +344,35 @@ class CausalSelfAttention(nn.Module):
         out = out.transpose(1, 2).contiguous().view(bsz, q_len, self.num_heads * self.head_dim)
         return self.o_proj(out)
 
+    def project_qkv_rope_write_triton(
+        self,
+        hidden_states: torch.Tensor,
+        cos: torch.Tensor,
+        sin: torch.Tensor,
+        paged_pool: PagedKVCachePool,
+        slot_mapping: torch.Tensor,
+        out_q: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        """Run single-GEMM QKV projection + fused Triton RoPE and KV block scatter."""
+        assert self._qkv_weight is not None
+        qkv = F.linear(hidden_states, self._qkv_weight, self._qkv_bias)
+        k_scales = paged_pool.k_scales[self.layer_idx] if paged_pool.k_scales is not None else None
+        v_scales = paged_pool.v_scales[self.layer_idx] if paged_pool.v_scales is not None else None
+        return triton_fused_qkv_rope_and_kv_write(
+            qkv=qkv,
+            cos=cos,
+            sin=sin,
+            slot_mapping=slot_mapping,
+            k_cache=paged_pool.k_cache[self.layer_idx],
+            v_cache=paged_pool.v_cache[self.layer_idx],
+            num_q_heads=self.num_heads,
+            num_kv_heads=self.num_kv_heads,
+            head_dim=self.head_dim,
+            k_scales=k_scales,
+            v_scales=v_scales,
+            out_q=out_q,
+        )
+
     def forward_paged(
         self,
         hidden_states: torch.Tensor,
@@ -354,24 +398,17 @@ class CausalSelfAttention(nn.Module):
             and self._qkv_weight.device == hidden_states.device
             and self._qkv_weight.dtype == hidden_states.dtype
         ):
-            qkv = F.linear(hidden_states, self._qkv_weight, self._qkv_bias)
             cos, sin = (
                 cos_sin
                 if cos_sin is not None
                 else rotary_emb.get_cos_sin(position_ids, dtype=hidden_states.dtype)
             )
-            q = triton_fused_qkv_rope_and_kv_write(
-                qkv=qkv,
+            q = self.project_qkv_rope_write_triton(
+                hidden_states=hidden_states,
                 cos=cos,
                 sin=sin,
+                paged_pool=paged_pool,
                 slot_mapping=batch_meta.slot_mapping,
-                k_cache=paged_pool.k_cache[self.layer_idx],
-                v_cache=paged_pool.v_cache[self.layer_idx],
-                num_q_heads=self.num_heads,
-                num_kv_heads=self.num_kv_heads,
-                head_dim=self.head_dim,
-                k_scales=k_scales,
-                v_scales=v_scales,
             )
         else:
             q, k, v = self._project_qkv(hidden_states, position_ids, rotary_emb, cos_sin=cos_sin)

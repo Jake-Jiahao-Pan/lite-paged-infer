@@ -92,6 +92,7 @@ class PagedBatchMetadata:
     max_prefill_q_len: int = 0
     max_pos_hint: int | None = None
     all_decode_sampled: bool = False
+    total_prefill_tokens: int = -1
 
     @property
     def num_prefill(self) -> int:
@@ -445,9 +446,64 @@ def paged_attention_varlen(
     k_scales: torch.Tensor | None = None,
     v_scales: torch.Tensor | None = None,
     use_flash_decoding: bool = True,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Mixed prefill + decode attention over non-contiguous physical KV blocks."""
-    total_prefill_tokens = sum(batch_meta.prefill_q_lens)
+    total_prefill_tokens = batch_meta.total_prefill_tokens if batch_meta.total_prefill_tokens >= 0 else sum(batch_meta.prefill_q_lens)
+    if out is not None and use_triton and TRITON_AVAILABLE:
+        if batch_meta.num_prefill > 0:
+            block_size = k_cache.shape[1]
+            if block_size >= 16 and (block_size & (block_size - 1) == 0):
+                batch_meta.ensure_prefill_tensors()
+                assert batch_meta.prefill_q_starts_t is not None
+                assert batch_meta.prefill_q_lens_t is not None
+                assert batch_meta.prefill_kv_lens_t is not None
+                triton_paged_prefill_attention(
+                    q_prefill=q[:total_prefill_tokens],
+                    k_cache=k_cache,
+                    v_cache=v_cache,
+                    prefill_q_starts=batch_meta.prefill_q_starts_t,
+                    prefill_q_lens=batch_meta.prefill_q_lens_t,
+                    prefill_kv_lens=batch_meta.prefill_kv_lens_t,
+                    prefill_block_tables=batch_meta.prefill_block_tables,
+                    max_q_len=batch_meta.max_prefill_q_len,
+                    scale=scale,
+                    k_scales=k_scales,
+                    v_scales=v_scales,
+                    out=out[:total_prefill_tokens],
+                )
+            else:
+                if batch_meta.prefill_masks is None:
+                    batch_meta.ensure_attention_masks(block_size)
+                out[:total_prefill_tokens].copy_(
+                    _paged_prefill_attention(
+                        q_prefill=q[:total_prefill_tokens],
+                        k_cache=k_cache,
+                        v_cache=v_cache,
+                        prefill_q_lens=batch_meta.prefill_q_lens,
+                        prefill_kv_lens=batch_meta.prefill_kv_lens,
+                        prefill_block_tables=batch_meta.prefill_block_tables,
+                        prefill_masks=batch_meta.prefill_masks,
+                        scale=scale,
+                        k_scales=k_scales,
+                        v_scales=v_scales,
+                    )
+                )
+        if batch_meta.num_decode > 0:
+            triton_paged_decode_attention(
+                q_decode=q[total_prefill_tokens:],
+                k_cache=k_cache,
+                v_cache=v_cache,
+                decode_block_tables=batch_meta.decode_block_tables,
+                decode_context_lens=batch_meta.decode_context_lens,
+                scale=scale,
+                k_scales=k_scales,
+                v_scales=v_scales,
+                use_flash_decoding=use_flash_decoding,
+                out=out[total_prefill_tokens:],
+            )
+        return out
+
     outputs: list[torch.Tensor] = []
 
     if batch_meta.num_prefill > 0:

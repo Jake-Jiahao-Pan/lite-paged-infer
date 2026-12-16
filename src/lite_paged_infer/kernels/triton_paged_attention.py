@@ -759,6 +759,7 @@ def triton_paged_prefill_attention(
     scale: float,
     k_scales: torch.Tensor | None = None,
     v_scales: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute variable-length paged prefill attention via Tensor Core tl.dot Triton kernel."""
     if not TRITON_AVAILABLE:
@@ -780,7 +781,8 @@ def triton_paged_prefill_attention(
     vs_ptr = v_scales if use_int8 else v_cache
     assert ks_ptr is not None and vs_ptr is not None
 
-    out = torch.empty_like(q_prefill)
+    if out is None:
+        out = torch.empty_like(q_prefill)
     if num_seqs == 0 or q_prefill.shape[0] == 0:
         return out
 
@@ -851,6 +853,7 @@ def triton_paged_decode_attention(
     use_flash_decoding: bool = True,
     num_splits: int | None = None,
     use_gqa_dot: bool = True,
+    out: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Compute batched decode PagedAttention via Triton (GQA tl.dot + Split-K FlashDecoding)."""
     if not TRITON_AVAILABLE:
@@ -869,7 +872,8 @@ def triton_paged_decode_attention(
 
     num_kv_groups = num_q_heads // num_kv_heads
     head_dim_pad = max(16, triton.next_power_of_2(head_dim))
-    out = torch.empty_like(q_decode)
+    if out is None:
+        out = torch.empty_like(q_decode)
     if num_seqs == 0:
         return out
 

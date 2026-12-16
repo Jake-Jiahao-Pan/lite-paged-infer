@@ -70,8 +70,8 @@
   <text x="506" y="217" class="mono">- Shares KV across G q</text>
   <text x="506" y="233" class="mono">- Split-K FlashDecode</text>
   <text x="506" y="249" class="mono">- Online LSE merge</text>
-  <text x="506" y="265" class="mono">- Pinned CUDA Graphs</text>
-  <text x="506" y="281" class="mono">  [1,2,4,6,8,12,16,24..]</text>
+  <text x="506" y="265" class="mono">- Full + Piecewise Graphs</text>
+  <text x="506" y="281" class="mono">  Decode [2..32] Mix [64..512]</text>
 
   <!-- Logit & Sampler -->
   <rect x="316" y="302" width="352" height="44" rx="6" fill="#ffffff" stroke="#64748b" stroke-width="1.2"/>

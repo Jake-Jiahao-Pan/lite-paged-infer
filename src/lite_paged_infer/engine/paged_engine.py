@@ -20,7 +20,11 @@ from lite_paged_infer.engine.scheduler import (
     SchedulerConfig,
 )
 from lite_paged_infer.kv_cache.block_manager import BlockManager
-from lite_paged_infer.kv_cache.cache_pool import PagedBatchMetadata, PagedKVCachePool
+from lite_paged_infer.kv_cache.cache_pool import (
+    PagedBatchMetadata,
+    PagedKVCachePool,
+    paged_attention_varlen,
+)
 from lite_paged_infer.model.llama import DecoderCausalLM
 
 
@@ -53,6 +57,24 @@ class _DecodeGraphEntry:
     output_logits: torch.Tensor
     output_argmax: torch.Tensor
     prev_real_b: int
+
+
+@dataclass
+class _PiecewiseGraphEntry:
+    bucket_tokens: int
+    head_graph: torch.cuda.CUDAGraph
+    mid_graphs: list[torch.cuda.CUDAGraph]
+    tail_graph: torch.cuda.CUDAGraph
+    gpu_scalars: torch.Tensor          # [3, bucket_tokens] (input_ids, position_ids, slot_mapping)
+    host_scalars: torch.Tensor         # [3, bucket_tokens] pinned CPU
+    np_scalars: Any
+    gpu_q: torch.Tensor
+    gpu_attn_out: torch.Tensor
+    gpu_residual: torch.Tensor
+    gpu_cos: torch.Tensor
+    gpu_sin: torch.Tensor
+    gpu_hidden: torch.Tensor
+    prev_real_t: int
 
 
 class PagedLLMEngine:
@@ -116,10 +138,23 @@ class PagedLLMEngine:
         self._step_generator = torch.Generator(device=self.device)
 
         self._decode_graphs: dict[int, _DecodeGraphEntry] = {}
+        self._piecewise_graphs: dict[int, _PiecewiseGraphEntry] = {}
         self._cuda_graph_pool = torch.cuda.graph_pool_handle() if self.use_cuda_graph else None
         if self.use_cuda_graph:
-            base_buckets = [1, 2, 4, 6, 8, 12, 16, 24, 32, 48, 64]
+            base_buckets = (
+                [2, 4, 6, 8, 12, 16, 24, 32, 48, 64] if max_num_seqs >= 2 else [1]
+            )
             self._graph_buckets = sorted({b for b in base_buckets if b < max_num_seqs} | {max_num_seqs})
+            pw_enabled = (
+                kv_quant != "int8_had"
+                and block_size >= 16
+                and (block_size & (block_size - 1) == 0)
+            )
+            self._piecewise_buckets = (
+                [b for b in (64, 128, 256, 384, 512) if b <= max_num_batched_tokens]
+                if pw_enabled
+                else []
+            )
             self._graph_max_blocks = min(
                 num_blocks, math.ceil(self.config.max_position_embeddings / block_size)
             )
@@ -131,6 +166,7 @@ class PagedLLMEngine:
             self._scratch_slot = self._scratch_block_id * block_size
         else:
             self._graph_buckets = []
+            self._piecewise_buckets = []
             self._graph_max_blocks = 0
             self._graph_rotary_limit = 0
             self._scratch_block_id = 0
@@ -145,11 +181,13 @@ class PagedLLMEngine:
         return torch.empty(shape, dtype=dtype)
 
     def warmup_cuda_graphs(self) -> None:
-        """Pre-capture all decode bucket CUDA graphs outside timed serving loops."""
+        """Pre-capture all decode and piecewise CUDA graphs outside timed serving loops."""
         if not self.use_cuda_graph:
             return
         for bucket in self._graph_buckets:
             self._get_or_capture_decode_graph(bucket)
+        for t_bucket in self._piecewise_buckets:
+            self._get_or_capture_piecewise_graph(t_bucket)
 
     def _build_batch(
         self, prefill_chunks: list[ScheduledChunk], decode_chunks: list[ScheduledChunk]
@@ -382,6 +420,230 @@ class PagedLLMEngine:
             )
         return next_tokens, sampled_requests
 
+    def _match_piecewise_bucket(self, num_tokens: int) -> int | None:
+        for b in self._piecewise_buckets:
+            if b >= num_tokens:
+                return b
+        return None
+
+    def _get_or_capture_piecewise_graph(self, bucket_tokens: int) -> _PiecewiseGraphEntry:
+        cached = self._piecewise_graphs.get(bucket_tokens)
+        if cached is not None:
+            return cached
+
+        core = self.model.model
+        act_dtype = core.embed_tokens.weight.dtype
+        assert self.config.head_dim is not None
+        head_dim = self.config.head_dim
+        num_q_heads = self.config.num_attention_heads
+        hidden_size = self.config.hidden_size
+        num_layers = self.config.num_hidden_layers
+
+        dummy_pos = torch.tensor([self._graph_rotary_limit - 1], device=self.device, dtype=torch.long)
+        core.rotary_emb.get_cos_sin(
+            dummy_pos, max_pos_hint=self._graph_rotary_limit - 1, dtype=act_dtype
+        )
+
+        gpu_scalars = torch.zeros((3, bucket_tokens), dtype=torch.long, device=self.device)
+        gpu_scalars[2].fill_(self._scratch_slot)
+        host_scalars = self._alloc_pinned_host((3, bucket_tokens), dtype=torch.long)
+        host_scalars.zero_()
+        host_scalars[2].fill_(self._scratch_slot)
+
+        gpu_q = torch.zeros((bucket_tokens, num_q_heads, head_dim), dtype=act_dtype, device=self.device)
+        gpu_attn_out = torch.zeros((bucket_tokens, num_q_heads, head_dim), dtype=act_dtype, device=self.device)
+        gpu_residual = torch.zeros((bucket_tokens, hidden_size), dtype=act_dtype, device=self.device)
+        gpu_cos = torch.zeros((bucket_tokens, head_dim), dtype=act_dtype, device=self.device)
+        gpu_sin = torch.zeros((bucket_tokens, head_dim), dtype=act_dtype, device=self.device)
+        gpu_hidden = torch.zeros((bucket_tokens, hidden_size), dtype=act_dtype, device=self.device)
+
+        input_ids = gpu_scalars[0]
+        position_ids = gpu_scalars[1]
+        slot_mapping = gpu_scalars[2]
+        max_pos_hint = self._graph_rotary_limit - 1
+
+        capture_stream = torch.cuda.Stream(device=self.device)
+        torch.cuda.synchronize(self.device)
+        with torch.cuda.stream(capture_stream):
+            for _ in range(2):
+                core.forward_piecewise_head(
+                    input_ids, position_ids, slot_mapping, self.kv_pool,
+                    max_pos_hint, gpu_q, gpu_residual, gpu_cos, gpu_sin,
+                )
+                for l_idx in range(num_layers - 1):
+                    core.forward_piecewise_mid(
+                        l_idx, gpu_attn_out, gpu_residual, gpu_cos, gpu_sin,
+                        slot_mapping, self.kv_pool, gpu_q,
+                    )
+                core.forward_piecewise_tail(gpu_attn_out, gpu_residual, gpu_hidden)
+        capture_stream.synchronize()
+
+        head_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(head_graph, pool=self._cuda_graph_pool, stream=capture_stream):
+            core.forward_piecewise_head(
+                input_ids, position_ids, slot_mapping, self.kv_pool,
+                max_pos_hint, gpu_q, gpu_residual, gpu_cos, gpu_sin,
+            )
+
+        mid_graphs: list[torch.cuda.CUDAGraph] = []
+        for l_idx in range(num_layers - 1):
+            mg = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(mg, pool=self._cuda_graph_pool, stream=capture_stream):
+                core.forward_piecewise_mid(
+                    l_idx, gpu_attn_out, gpu_residual, gpu_cos, gpu_sin,
+                    slot_mapping, self.kv_pool, gpu_q,
+                )
+            mid_graphs.append(mg)
+
+        tail_graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(tail_graph, pool=self._cuda_graph_pool, stream=capture_stream):
+            core.forward_piecewise_tail(gpu_attn_out, gpu_residual, gpu_hidden)
+        capture_stream.synchronize()
+
+        entry = _PiecewiseGraphEntry(
+            bucket_tokens=bucket_tokens,
+            head_graph=head_graph,
+            mid_graphs=mid_graphs,
+            tail_graph=tail_graph,
+            gpu_scalars=gpu_scalars,
+            host_scalars=host_scalars,
+            np_scalars=host_scalars.numpy(),
+            gpu_q=gpu_q,
+            gpu_attn_out=gpu_attn_out,
+            gpu_residual=gpu_residual,
+            gpu_cos=gpu_cos,
+            gpu_sin=gpu_sin,
+            gpu_hidden=gpu_hidden,
+            prev_real_t=bucket_tokens,
+        )
+        self._piecewise_graphs[bucket_tokens] = entry
+        return entry
+
+    def _run_piecewise_graph(
+        self,
+        bucket_tokens: int,
+        prefill_chunks: list[ScheduledChunk],
+        decode_chunks: list[ScheduledChunk],
+        seed: int,
+    ) -> tuple[list[int], list[GenerationRequest]]:
+        entry = self._get_or_capture_piecewise_graph(bucket_tokens)
+        np_s = entry.np_scalars
+        bm = self.block_manager
+
+        sample_indices: list[int] = []
+        sampled_requests: list[GenerationRequest] = []
+        prefill_q_lens: list[int] = []
+        prefill_kv_lens: list[int] = []
+        prefill_tables: list[list[int]] = []
+        decode_tables: list[list[int]] = []
+        decode_context_lens: list[int] = []
+
+        cursor = 0
+        total_prefill_tokens = 0
+        for chunk in prefill_chunks + decode_chunks:
+            req = chunk.request
+            all_tokens = req.all_token_ids
+            start_pos = bm.get_num_computed_tokens(req.request_id)
+            slots = bm.prepare_slots(req.request_id, all_tokens, chunk.num_tokens)
+            n_tok = chunk.num_tokens
+            end_pos = start_pos + n_tok
+
+            np_s[0, cursor : cursor + n_tok] = all_tokens[start_pos:end_pos]
+            np_s[1, cursor : cursor + n_tok] = range(start_pos, end_pos)
+            np_s[2, cursor : cursor + n_tok] = slots
+            cursor += n_tok
+
+            if chunk.will_sample:
+                sample_indices.append(cursor - 1)
+                sampled_requests.append(req)
+
+            block_ids = bm.get_block_ids(req.request_id)
+            if chunk.is_prefill:
+                total_prefill_tokens += n_tok
+                prefill_q_lens.append(n_tok)
+                prefill_kv_lens.append(end_pos)
+                prefill_tables.append(list(block_ids))
+            else:
+                decode_tables.append(list(block_ids))
+                decode_context_lens.append(end_pos)
+
+        real_t = cursor
+        if real_t < entry.prev_real_t:
+            np_s[0, real_t : entry.prev_real_t] = 0
+            np_s[1, real_t : entry.prev_real_t] = 0
+            np_s[2, real_t : entry.prev_real_t] = self._scratch_slot
+        entry.prev_real_t = real_t
+
+        entry.gpu_scalars.copy_(entry.host_scalars, non_blocking=True)
+
+        meta = PagedBatchMetadata(
+            slot_mapping=entry.gpu_scalars[2, :real_t],
+            sample_indices=torch.tensor(sample_indices, dtype=torch.long, device=self.device),
+            prefill_q_lens=prefill_q_lens,
+            prefill_kv_lens=prefill_kv_lens,
+            prefill_block_tables=_pad_block_tables(prefill_tables, self.device),
+            decode_block_tables=_pad_block_tables(decode_tables, self.device),
+            decode_context_lens=torch.tensor(decode_context_lens, dtype=torch.long, device=self.device),
+            max_pos_hint=self._graph_rotary_limit - 1,
+            all_decode_sampled=False,
+            total_prefill_tokens=total_prefill_tokens,
+        )
+        meta.ensure_prefill_tensors()
+
+        entry.head_graph.replay()
+        q_slice = entry.gpu_q[:real_t]
+        attn_out_slice = entry.gpu_attn_out[:real_t]
+        num_layers = self.config.num_hidden_layers
+        assert self.config.head_dim is not None
+        scale = 1.0 / math.sqrt(self.config.head_dim)
+        k_caches = self.kv_pool.k_cache
+        v_caches = self.kv_pool.v_cache
+        k_scales_all = self.kv_pool.k_scales
+        v_scales_all = self.kv_pool.v_scales
+
+        for l_idx in range(num_layers):
+            paged_attention_varlen(
+                q=q_slice,
+                k_cache=k_caches[l_idx],
+                v_cache=v_caches[l_idx],
+                batch_meta=meta,
+                scale=scale,
+                use_triton=True,
+                k_scales=k_scales_all[l_idx] if k_scales_all is not None else None,
+                v_scales=v_scales_all[l_idx] if v_scales_all is not None else None,
+                use_flash_decoding=self.use_flash_decoding,
+                out=attn_out_slice,
+            )
+            if l_idx < num_layers - 1:
+                entry.mid_graphs[l_idx].replay()
+            else:
+                entry.tail_graph.replay()
+
+        if meta.sample_indices.numel() == 0:
+            return [], []
+        logits = self.model.compute_logits(entry.gpu_hidden[meta.sample_indices])
+        if all(r.sampling_params.temperature <= 0.0 for r in sampled_requests):
+            next_tokens = torch.argmax(logits, dim=-1).tolist()
+        else:
+            self._step_generator.manual_seed(seed)
+            next_tokens = sample_tokens(
+                logits,
+                [req.sampling_params for req in sampled_requests],
+                generator=self._step_generator,
+            )
+        return next_tokens, sampled_requests
+
+    def _finalize_step(
+        self, sampled_requests: list[GenerationRequest], next_tokens: list[int]
+    ) -> list[GenerationRequest]:
+        now = time.perf_counter()
+        finished: list[GenerationRequest] = []
+        for req, tok in zip(sampled_requests, next_tokens):
+            if req.append_output_token(tok, timestamp=now, eos_token_id=self.config.eos_token_id):
+                self.scheduler.finish_request(req)
+                finished.append(req)
+        return finished
+
     def step(self, seed: int = 0) -> list[GenerationRequest]:
         """Execute one continuous-batching iteration and return requests finished in this step."""
         sched_out = self.scheduler.schedule()
@@ -407,15 +669,23 @@ class PagedLLMEngine:
                     next_tokens, sampled_requests = self._run_decode_graph_fast(
                         bucket, decode_chunks, seed=seed
                     )
-                    now = time.perf_counter()
-                    finished: list[GenerationRequest] = []
-                    for req, tok in zip(sampled_requests, next_tokens):
-                        if req.append_output_token(
-                            tok, timestamp=now, eos_token_id=self.config.eos_token_id
-                        ):
-                            self.scheduler.finish_request(req)
-                            finished.append(req)
-                    return finished
+                    return self._finalize_step(sampled_requests, next_tokens)
+
+        if self.use_cuda_graph and self._piecewise_buckets:
+            all_chunks = sched_out.prefill_chunks + sched_out.decode_chunks
+            total_t = sum(c.num_tokens for c in all_chunks)
+            t_bucket = self._match_piecewise_bucket(total_t)
+            if t_bucket is not None:
+                bm = self.block_manager
+                max_pos = max(
+                    bm.get_num_computed_tokens(c.request.request_id) + c.num_tokens - 1
+                    for c in all_chunks
+                )
+                if max_pos < self._graph_rotary_limit:
+                    next_tokens, sampled_requests = self._run_piecewise_graph(
+                        t_bucket, sched_out.prefill_chunks, sched_out.decode_chunks, seed=seed
+                    )
+                    return self._finalize_step(sampled_requests, next_tokens)
 
         input_ids, position_ids, meta, sampled_requests = self._build_batch(
             sched_out.prefill_chunks, sched_out.decode_chunks
@@ -432,13 +702,7 @@ class PagedLLMEngine:
         next_tokens = sample_tokens(
             logits, [req.sampling_params for req in sampled_requests], generator=self._step_generator
         )
-        now = time.perf_counter()
-        finished = []
-        for req, tok in zip(sampled_requests, next_tokens):
-            if req.append_output_token(tok, timestamp=now, eos_token_id=self.config.eos_token_id):
-                self.scheduler.finish_request(req)
-                finished.append(req)
-        return finished
+        return self._finalize_step(sampled_requests, next_tokens)
 
     def generate(
         self, requests: Iterable[GenerationRequest], seed: int = 0

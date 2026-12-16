@@ -203,6 +203,34 @@ class TestTritonKernels(unittest.TestCase):
         )
         eng_graph.generate(reqs_graph)
         self.assertGreaterEqual(len(eng_graph._decode_graphs), 1)
+        self.assertGreaterEqual(len(eng_graph._piecewise_graphs), 1)
+
+        # Verify shared fused weight storage (zero duplicate QKV / GateUp weight buffers)
+        l0 = model.model.layers[0]
+        self.assertIsNotNone(l0.self_attn._qkv_weight)
+        self.assertEqual(l0.self_attn.q_proj.weight.data_ptr(), l0.self_attn._qkv_weight.data_ptr())
+        self.assertIsNotNone(l0.mlp._gate_up_weight)
+        self.assertEqual(l0.mlp.gate_proj.weight.data_ptr(), l0.mlp._gate_up_weight.data_ptr())
+
+        # Also test forced mixed prefill+decode steps (max_num_seqs=2) through Piecewise CUDA Graphs
+        reqs_pt_mix = [
+            GenerationRequest(rid, list(p), SamplingParams(max_new_tokens=n, ignore_eos=True))
+            for rid, p, n in specs
+        ]
+        reqs_cg_mix = [
+            GenerationRequest(rid, list(p), SamplingParams(max_new_tokens=n, ignore_eos=True))
+            for rid, p, n in specs
+        ]
+        PagedLLMEngine(model, num_blocks=64, block_size=16, max_num_seqs=2, use_triton=False).generate(
+            reqs_pt_mix
+        )
+        eng_mix = PagedLLMEngine(
+            model, num_blocks=64, block_size=16, max_num_seqs=2, use_triton=True, use_cuda_graph=True
+        )
+        eng_mix.generate(reqs_cg_mix)
+        self.assertGreaterEqual(len(eng_mix._piecewise_graphs), 1)
+        for r_pt, r_cg in zip(reqs_pt_mix, reqs_cg_mix):
+            self.assertEqual(r_pt.output_token_ids, r_cg.output_token_ids)
 
         for r_pt, r_ea, r_cg in zip(reqs_pt, reqs_eager, reqs_graph):
             self.assertEqual(r_pt.output_token_ids, r_ea.output_token_ids)
