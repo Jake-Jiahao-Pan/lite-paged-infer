@@ -109,11 +109,14 @@ def _run_lite_engine(backend: str, model_dir: str, specs: list[WorkloadSpec], ma
         }
 
     cfg_map = {
-        "paged_pytorch": ("Paged PyTorch (ours)", False, False),
-        "paged_triton_eager": ("Paged Triton Eager (ours)", True, False),
-        "paged_triton_graph": ("Paged Triton + CUDAGraph (ours)", True, True),
+        "paged_pytorch": ("Paged PyTorch (ours, FP16)", False, False, "none", "none"),
+        "paged_triton_eager": ("Paged Triton Eager (ours, FP16)", True, False, "none", "none"),
+        "paged_triton_graph": ("Paged Triton + Async CUDAGraph (ours, FP16)", True, True, "none", "none"),
+        "paged_triton_had_graph": ("Paged Triton + INT8-Had KV + CUDAGraph (ours)", True, True, "int8_had", "none"),
+        "paged_triton_w8a16_graph": ("Paged Triton W8A16 + CUDAGraph (ours, INT8 Wt)", True, True, "none", "int8"),
+        "paged_triton_w8kv8had_graph": ("Paged Triton W8A16+INT8-Had + CUDAGraph (ours)", True, True, "int8_had", "int8"),
     }
-    label, use_triton, use_graph = cfg_map[backend]
+    label, use_triton, use_graph, kv_q, w_q = cfg_map[backend]
     eng = PagedLLMEngine(
         model,
         num_blocks=512,
@@ -123,6 +126,8 @@ def _run_lite_engine(backend: str, model_dir: str, specs: list[WorkloadSpec], ma
         enable_prefix_caching=False,
         enable_chunked_prefill=True,
         kv_dtype=torch.float16,
+        kv_quant=kv_q,
+        weight_quant=w_q,
         use_triton=use_triton,
         use_flash_decoding=True,
         use_cuda_graph=use_graph,
@@ -290,16 +295,19 @@ def plot_external_baselines(payload: dict, out_path: Path) -> None:
     color_map = {
         "HF Transformers (batched)": "#999999",
         "StaticBatch (ours)": "#d95f02",
-        "Paged PyTorch (ours)": "#7570b3",
-        "Paged Triton Eager (ours)": "#e7298a",
-        "Paged Triton + CUDAGraph (ours)": "#1b9e77",
+        "Paged PyTorch (ours, FP16)": "#7570b3",
+        "Paged Triton Eager (ours, FP16)": "#e7298a",
         "vLLM (Eager)": "#66a61e",
         "vLLM (CUDA Graph)": "#1f78b4",
+        "Paged Triton + Async CUDAGraph (ours, FP16)": "#1b9e77",
+        "Paged Triton + INT8-Had KV + CUDAGraph (ours)": "#17becf",
+        "Paged Triton W8A16 + CUDAGraph (ours, INT8 Wt)": "#e6ab02",
+        "Paged Triton W8A16+INT8-Had + CUDAGraph (ours)": "#d95f02",
     }
     colors = [color_map.get(lbl, "#386cb0") for lbl in labels]
 
     plt.style.use("seaborn-v0_8-whitegrid")
-    fig, axes = plt.subplots(1, 2, figsize=(14.5, 5.2), dpi=180)
+    fig, axes = plt.subplots(1, 2, figsize=(15.0, 6.2), dpi=180)
     y_pos = list(range(len(labels)))
 
     # Panel 1: Output Throughput (tokens/s)
@@ -365,6 +373,9 @@ def main() -> None:
             "paged_pytorch",
             "paged_triton_eager",
             "paged_triton_graph",
+            "paged_triton_had_graph",
+            "paged_triton_w8a16_graph",
+            "paged_triton_w8kv8had_graph",
             "vllm_eager",
             "vllm_graph",
         ],
@@ -388,7 +399,15 @@ def main() -> None:
     if args.backend != "all":
         if args.backend == "hf":
             rec = _run_hf_batched(args.model_dir, specs, args.max_num_seqs)
-        elif args.backend in ("static", "paged_pytorch", "paged_triton_eager", "paged_triton_graph"):
+        elif args.backend in (
+            "static",
+            "paged_pytorch",
+            "paged_triton_eager",
+            "paged_triton_graph",
+            "paged_triton_had_graph",
+            "paged_triton_w8a16_graph",
+            "paged_triton_w8kv8had_graph",
+        ):
             rec = _run_lite_engine(args.backend, args.model_dir, specs, args.max_num_seqs)
         elif args.backend == "vllm_eager":
             rec = _run_vllm(args.model_dir, specs, args.max_num_seqs, enforce_eager=True)
@@ -404,9 +423,12 @@ def main() -> None:
         "static",
         "paged_pytorch",
         "paged_triton_eager",
-        "paged_triton_graph",
         "vllm_eager",
         "vllm_graph",
+        "paged_triton_graph",
+        "paged_triton_had_graph",
+        "paged_triton_w8a16_graph",
+        "paged_triton_w8kv8had_graph",
     ]
     results: list[dict] = []
     for backend in order:

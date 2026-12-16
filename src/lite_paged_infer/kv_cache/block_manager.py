@@ -27,12 +27,14 @@ class SequenceBlockTable:
     block_hashes: list[bytes | None] = field(default_factory=list)
     num_computed_tokens: int = 0
     num_cached_tokens: int = 0
+    num_hashed_blocks: int = 0
 
     def reset(self) -> None:
         self.block_ids.clear()
         self.block_hashes.clear()
         self.num_computed_tokens = 0
         self.num_cached_tokens = 0
+        self.num_hashed_blocks = 0
 
 
 class BlockAllocator:
@@ -209,6 +211,7 @@ class BlockManager:
 
         table.num_cached_tokens = len(table.block_ids) * self.block_size
         table.num_computed_tokens = table.num_cached_tokens
+        table.num_hashed_blocks = len(table.block_hashes)
         self.tables[seq_id] = table
         return table
 
@@ -219,7 +222,11 @@ class BlockManager:
         return self.allocator.num_free_blocks >= additional
 
     def prepare_slots(
-        self, seq_id: str, all_token_ids: list[int], num_new_tokens: int
+        self,
+        seq_id: str,
+        all_token_ids: list[int],
+        num_new_tokens: int,
+        register_hashes: bool = True,
     ) -> list[int]:
         """Allocate blocks for [num_computed_tokens, target_len) and return physical slot IDs."""
         table = self.tables[seq_id]
@@ -241,9 +248,13 @@ class BlockManager:
             for pos in range(start_pos, target_len)
         ]
 
-        prev_full_blocks = start_pos // self.block_size
+        prev_full_blocks = table.num_hashed_blocks
         new_full_blocks = target_len // self.block_size
-        if self.allocator.enable_prefix_caching and new_full_blocks > prev_full_blocks:
+        if (
+            register_hashes
+            and self.allocator.enable_prefix_caching
+            and new_full_blocks > prev_full_blocks
+        ):
             parent_hash = table.block_hashes[prev_full_blocks - 1] if prev_full_blocks > 0 else None
             for blk_idx in range(prev_full_blocks, new_full_blocks):
                 start = blk_idx * self.block_size
@@ -252,9 +263,55 @@ class BlockManager:
                 table.block_hashes[blk_idx] = blk_hash
                 self.allocator.register_hash(table.block_ids[blk_idx], blk_hash)
                 parent_hash = blk_hash
+            table.num_hashed_blocks = new_full_blocks
 
         table.num_computed_tokens = target_len
         return slots
+
+    def prepare_next_decode_slot(self, seq_id: str) -> int:
+        """Allocate slot for the next decode token without requiring all_token_ids values."""
+        table = self.tables[seq_id]
+        pos = table.num_computed_tokens
+        needed_blocks = (pos + self.block_size) // self.block_size
+        while len(table.block_ids) < needed_blocks:
+            blk_id = self.allocator.allocate()
+            table.block_ids.append(blk_id)
+            table.block_hashes.append(None)
+        table.num_computed_tokens = pos + 1
+        return table.block_ids[pos // self.block_size] * self.block_size + (pos % self.block_size)
+
+    def sync_prefix_hashes(self, seq_id: str, all_token_ids: list[int]) -> None:
+        """Register hashes for any newly completed blocks once in-flight token IDs land on CPU."""
+        if not self.allocator.enable_prefix_caching:
+            return
+        table = self.tables.get(seq_id)
+        if table is None:
+            return
+        full_blocks = min(table.num_computed_tokens, len(all_token_ids)) // self.block_size
+        if full_blocks <= table.num_hashed_blocks:
+            return
+        parent_hash = (
+            table.block_hashes[table.num_hashed_blocks - 1] if table.num_hashed_blocks > 0 else None
+        )
+        for blk_idx in range(table.num_hashed_blocks, full_blocks):
+            start = blk_idx * self.block_size
+            chunk = all_token_ids[start : start + self.block_size]
+            blk_hash = _hash_block_tokens(parent_hash, chunk)
+            table.block_hashes[blk_idx] = blk_hash
+            self.allocator.register_hash(table.block_ids[blk_idx], blk_hash)
+            parent_hash = blk_hash
+        table.num_hashed_blocks = full_blocks
+
+    def rollback_tokens(self, seq_id: str, new_computed_tokens: int) -> None:
+        """Rewind computed KV pointer after speculative draft rejection without freeing active prefix."""
+        table = self.tables[seq_id]
+        table.num_computed_tokens = new_computed_tokens
+        needed_blocks = math.ceil(max(0, new_computed_tokens) / self.block_size)
+        if not self.allocator.enable_prefix_caching:
+            while len(table.block_ids) > needed_blocks:
+                blk_id = table.block_ids.pop()
+                table.block_hashes.pop()
+                self.allocator.free(blk_id)
 
     def free_sequence(self, seq_id: str) -> None:
         """Release all physical blocks belonging to a finished or preempted sequence."""

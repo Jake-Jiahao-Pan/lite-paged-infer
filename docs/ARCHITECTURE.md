@@ -1,33 +1,29 @@
 # Architecture Overview
 
-`lite-paged-infer` separates **Model Execution**, **KV Memory Management**, and **Iteration-Level Scheduling** into three cleanly decoupled subsystems, matching the design pattern of production serving engines like vLLM and Sarathi-Serve.
+`lite-paged-infer` separates **Model Execution**, **KV Memory Management**, and **Async Iteration-Level Scheduling** into three cleanly decoupled subsystems, matching the design pattern of production serving engines like vLLM and SGLang.
 
 ![lite-paged-infer Architecture](architecture.svg)
 
-## 1. Fused-Projection Decoder Core (`src/lite_paged_infer/model/`)
-- **`RMSNorm`**: Float32 variance accumulation for numerical stability across `fp16`/`bf16`.
-- **`RotaryEmbedding`**: Precomputed `(cos, sin)` tables with cached model-`dtype` views (`_cos_typed`, `_sin_typed`) indexed by arbitrary per-token `position_ids`, eliminating per-layer `.to(dtype)` casts.
-- **`CausalSelfAttention` & `SwiGLU`**: Maintain HuggingFace-compatible `q_proj`/`k_proj`/`v_proj` and `gate_proj`/`up_proj` submodules for `strict=True` loading, with `pack_fused_weights()` packing contiguous `qkv_proj` and `gate_up_proj` matrices and aliasing `nn.Parameter.data` directly to views (eliminating ~478 MB of duplicate weight VRAM while auto-invalidating via `register_load_state_dict_post_hook`).
+## 1. Zero-Duplicate & W8A16 Decoder Core (`src/lite_paged_infer/model/`)
+- **Host-Mmap Lazy Safetensors Loader (`hf_loader.py`)**: Streams tensors via read-only CPU mmap and casts BF16/FP32 directly onto the target CUDA device without temporary double-GPU-buffer spikes during load.
+- **`RMSNorm` & `RotaryEmbedding`**: Float32 variance accumulation for `fp16`/`bf16` stability; precomputed `(cos, sin)` tables cached in the model activation dtype (`_cos_typed`, `_sin_typed`).
+- **Shared Fused Weights (`CausalSelfAttention` & `SwiGLU`)**: `pack_fused_weights()` concatenates `q/k/v` and `gate/up` projections and aliases `nn.Parameter.data` directly to contiguous views (preserving HF `state_dict()` parity with zero duplicate weight VRAM).
+- **W8A16 Weight-Only Quantization (`quantize_weights_int8()`)**: Converts fused QKV, O, GateUp, Down, and LM-head weights into symmetric per-channel `int8` (`weight_quant="int8"`), freeing FP16 buffers in-place—and when `tie_word_embeddings=True`, **`embed_tokens_lookup` shares the quantized `int8` LM-head storage** (`model.lm_head.weight = None`, `embed_tokens.weight = None`), cutting total serving Peak VRAM from `1234 MB` down to **`615–623 MB`**.
+- **Zero-Overhead Hadamard Folding (`prepare_hadamard_o_proj()`)**: Pre-multiplies $H_D$ into `o_proj` weights before execution (and before W8A16 quantization when combined) so `int8_had` eliminates runtime inverse Hadamard matrix multiplies after attention.
 
-## 2. Paged KV Cache & Automatic Prefix Caching (`src/lite_paged_infer/kv_cache/`)
-- **`BlockAllocator`**:
-  - Maintains physical block IDs in an `OrderedDict` LRU free pool with per-block `ref_counts`.
-  - When **Automatic Prefix Caching (APC)** is enabled, completed KV blocks are hashed via a rolling 128-bit `blake2b` chain `(parent_hash, token_ids_block)`.
-  - Freed blocks with `ref_count == 0` remain searchable in `hash_to_block` until LRU-evicted for a new allocation, allowing zero-copy prefix reuse across independent requests.
-- **`PagedKVCachePool`**:
-  - Contiguous physical GPU slabs `[num_blocks + extra_blocks, block_size, num_kv_heads, head_dim]` per Transformer layer (`extra_blocks=1` reserves a dedicated scratch sink block for padded CUDA Graph decode slots).
-  - Supports FP16/FP32 storage, **`int8`** (symmetric per-token-per-head), and **`int8_had`** (Walsh-Hadamard orthogonal rotation + `group_size=16` INT8 scales) with online FP32 register dequantization inside Triton attention kernels.
+## 2. Paged KV Cache & Prefix Cache (`src/lite_paged_infer/kv_cache/`)
+- **`BlockAllocator` & `BlockManager`**:
+  - `OrderedDict` LRU free pool with reference counts and chained 128-bit `blake2b` Automatic Prefix Caching (APC).
+  - Fast-path `prepare_next_decode_slot()` + `sync_prefix_hashes()` lets async decode overlap schedule the next step before GPU token IDs return to CPU; `rollback_tokens()` cleanly rewinds computed lengths after speculative draft rejection.
+- **`PagedKVCachePool`**: Contiguous `[num_blocks + extra_blocks, block_size, num_kv_heads, head_dim]` slabs supporting `fp16`, `int8` (symmetric per-head), and `int8_had` (Walsh-Hadamard rotation + `group_size=16` scales).
 
-## 3. Custom Triton Fused Kernels & Pinned CUDA Graph Replay (`src/lite_paged_infer/kernels/` & `engine/`)
-- **`triton_fused_add_rms_norm_inplace`**: Fuses residual add + FP32-variance RMSNorm in a single SRAM pass while updating `residual` in-place, removing HBM round-trips and intermediate residual allocations.
-- **`triton_fused_qkv_rope_and_kv_write`**: Rotates Q and K straight out of packed `qkv_proj` `[T, (H_q + 2*H_kv)*D]` tensors and scatters rotated K and V (with optional INT8 quantization) directly into non-contiguous KV pool blocks in a single kernel per layer.
-- **`triton_silu_and_mul`**: Coalesced SwiGLU activation (`silu(gate) * up`) directly over packed `gate_up_proj` outputs.
-- **`triton_paged_prefill_attention` & `triton_paged_decode_attention`**: Tensor Core (`tl.dot`) block-tiled prefill and GQA-grouped decode supporting pre-allocated zero-copy `out=` buffers, 3D/4D INT8 scales, and SM-aware Split-K FlashDecoding (`_flash_decode_splitk_stage2`).
-- **Full + Piecewise Pinned CUDA Graph Replay (`PagedLLMEngine`)**: Uses contiguous pinned host staging (`[4, bucket_size]` decode / `[3, T_pad]` piecewise) updated via zero-copy NumPy views and non-blocking H2D DMA, skips `hidden[sample_indices]` via `all_decode_sampled`, captures `torch.argmax` inside decode graphs (`[2, 4, 6, 8, 12, 16, ...]`), and captures `head`/`mid`/`tail` Piecewise graphs (`[64, 128, 256, 384, 512]`) around dynamic attention for mixed prefill+decode batches.
+## 3. Custom Triton Fused Kernels (`src/lite_paged_infer/kernels/`)
+- **`triton_w8a16_linear` (`triton_w8a16.py`)**: Per-channel `int8` -> `fp16`/`bf16` dequantization in registers fused into Tensor Core `tl.dot` with optional bias (`BLOCK_N=64` for large vocab LM-head projections, `BLOCK_M=32, BLOCK_N=128` for prefill), reaching **~2×** speedup over FP16 cuBLAS at decode (`B <= 16`).
+- **`triton_fused_qkv_rope_and_kv_write` (`triton_fused_ops.py`)**: Rotates Q/K directly from packed `qkv_proj` outputs and scatters K/V into physical KV blocks in 1 kernel/layer, including `_fused_qkv_rope_had_kv_write_kernel` for in-kernel Walsh-Hadamard quadrant `tl.dot` rotation + group-16 `int8_had` quantization on FP16/BF16 GPU runs. Also exports `triton_patch_next_input_ids` for GPU-resident async token handoff.
+- **`triton_fused_add_rms_norm_inplace` & `triton_silu_and_mul`**: In-place residual update + RMSNorm and coalesced SwiGLU activation.
+- **`triton_paged_prefill_attention` & `triton_paged_decode_attention`**: `tl.dot` block-tiled causal prefill, GQA-grouped `tl.dot` decode, 3D/4D INT8 scale dequantization, and power-of-2 Split-K FlashDecoding (`{1, 2, 4, 8, 16}` preventing mid-run Triton JIT stalls).
 
-## 4. Iteration-Level Continuous Batching (`src/lite_paged_infer/engine/`)
-- **`ContinuousBatchScheduler`**:
-  - **Phase 1 (Running)**: Schedules 1-token decode steps and chunked-prefill continuations; if free blocks run out, preempts the lowest-priority running sequence (freeing its blocks and placing it at the front of the waiting queue for deterministic recomputation).
-  - **Phase 2 (Admission)**: Admits waiting requests up to `max_num_seqs` and `max_num_batched_tokens`, automatically skipping cached prefix blocks during prefill.
-- **`StaticBatchLLMEngine` (Baseline)**:
-  - Pre-allocates `[max_batch_size, max_model_len, num_kv_heads, head_dim]` buffers, left-pads prompts to the batch max length, and executes lockstep decode until the longest sequence finishes—faithfully reproducing static-batching memory fragmentation and head-of-line blocking.
+## 4. Async Overlapped Decoding, Shared Piecewise Graphs & Speculative Verification (`src/lite_paged_infer/engine/`)
+- **Zero-Sync Async Decode Overlap (`_launch_async_decode_step` / `_drain_async_decode_step`)**: Double-buffered pinned host metadata (`[2, 5, bucket]`, `[2, bucket, max_blocks]`) + non-blocking D2H `output_argmax` copy + `triton_patch_next_input_ids` launch step $t+1$ onto the GPU stream while step $t$ finishes, overlapping CPU scheduling and WDDM graph dispatch behind GPU execution with 100% deterministic token parity.
+- **Shared-Workspace FULL + PIECEWISE CUDA Graphs**: Captures Full Decode graphs (`[2, 4, 6, 8, 12, 16, ...]`) and `head`/`mid`/`tail` Piecewise graphs (`[64, 128, 256, 384, 512, 1024, 1408, 1536]`) over ONE shared `_PiecewiseWorkspace` and pinned staging buffers—covering large initial prefills, mixed prefill+decode steps, `int8_had`, and multi-token speculative verification.
+- **Lossless Prompt-Lookup Speculative Decoding (`speculative_draft_tokens > 0`)**: Suffix n-gram matcher (`find_prompt_lookup_draft`) verified in parallel via `triton_paged_prefill_attention` and Piecewise CUDA Graphs with exact KV slot rollback on mismatch (`3.38x–3.43x` speedup on RAG / context-copying workloads with `4/4` bit-exact output match).

@@ -14,6 +14,8 @@ from lite_paged_infer.kernels import (
     triton_paged_prefill_attention,
     triton_rms_norm,
     triton_silu_and_mul,
+    triton_w8a16_linear,
+    quantize_weight_int8_per_channel,
 )
 from lite_paged_infer.kv_cache.cache_pool import (
     _paged_decode_attention,
@@ -272,6 +274,120 @@ class TestTritonKernels(unittest.TestCase):
         self.assertLess((q_tr - q_ref).abs().max().item(), 5e-3)
         self.assertLess((kc.view(-1, hkv, hd)[slots] - k_ref).abs().max().item(), 5e-3)
         self.assertLess((vc.view(-1, hkv, hd)[slots] - vv).abs().max().item(), 1e-4)
+
+    def test_triton_w8a16_linear_and_engine_with_cuda_graph(self) -> None:
+        torch.manual_seed(17)
+        for m_rows, n_out, k_in, has_bias in [(6, 1152, 896, True), (64, 512, 256, False)]:
+            x = torch.randn(m_rows, k_in, device="cuda", dtype=torch.float16) * 0.2
+            w = torch.randn(n_out, k_in, device="cuda", dtype=torch.float16) * 0.1
+            b = torch.randn(n_out, device="cuda", dtype=torch.float16) * 0.05 if has_bias else None
+            w_q, w_s = quantize_weight_int8_per_channel(w)
+            out_tr = triton_w8a16_linear(x, w_q, w_s, bias=b)
+            out_ref = torch.nn.functional.linear(x, w_q.to(torch.float16) * w_s[:, None], b)
+            self.assertLess((out_tr - out_ref).abs().max().item(), 5e-3)
+
+        cfg = ModelConfig(
+            vocab_size=256,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            max_position_embeddings=256,
+        )
+        model = DecoderCausalLM.from_random(cfg, device="cuda", dtype=torch.float16, seed=31)
+        specs = [("w0", [3, 4, 5, 6, 7], 10), ("w1", [8, 9, 10, 11, 12, 13], 14)]
+        reqs_w8 = [
+            GenerationRequest(rid, list(p), SamplingParams(max_new_tokens=n, ignore_eos=True))
+            for rid, p, n in specs
+        ]
+        eng_w8 = PagedLLMEngine(
+            model,
+            num_blocks=64,
+            block_size=16,
+            max_num_seqs=4,
+            weight_quant="int8",
+            use_triton=True,
+            use_cuda_graph=True,
+        )
+        metrics = eng_w8.generate(reqs_w8)
+        self.assertEqual(metrics.engine_name, "PagedTritonW8A16Engine")
+        self.assertIsNone(model.lm_head.weight)
+        self.assertIsNone(model.model.embed_tokens.weight)
+        self.assertEqual(eng_w8.block_manager.allocator.num_active_blocks, 0)
+
+    def test_async_decode_pipeline_and_speculative_triton_cuda_graph(self) -> None:
+        cfg = ModelConfig(
+            vocab_size=256,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            max_position_embeddings=256,
+        )
+        model = DecoderCausalLM.from_random(cfg, device="cuda", dtype=torch.float16, seed=101)
+        specs = [
+            ("a0", [1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3], 18),
+            ("a1", [5, 6, 7, 8, 9, 5, 6, 7], 12),
+            ("a2", [10, 11, 12, 13], 20),
+        ]
+
+        reqs_async = [
+            GenerationRequest(rid, list(p), SamplingParams(max_new_tokens=n, ignore_eos=True))
+            for rid, p, n in specs
+        ]
+        eng_async = PagedLLMEngine(
+            model,
+            num_blocks=64,
+            block_size=16,
+            max_num_seqs=2,
+            enable_prefix_caching=False,
+            use_triton=True,
+            use_cuda_graph=True,
+        )
+        eng_async.generate(reqs_async)
+
+        reqs_sync = [
+            GenerationRequest(rid, list(p), SamplingParams(max_new_tokens=n, ignore_eos=True))
+            for rid, p, n in specs
+        ]
+        eng_sync = PagedLLMEngine(
+            model,
+            num_blocks=64,
+            block_size=16,
+            max_num_seqs=2,
+            enable_prefix_caching=False,
+            use_triton=True,
+            use_cuda_graph=True,
+        )
+        for req in reqs_sync:
+            eng_sync.scheduler.add_request(req)
+        step_i = 0
+        while eng_sync.scheduler.has_unfinished_requests():
+            eng_sync.step(seed=step_i)
+            step_i += 1
+        for r_a, r_s in zip(reqs_async, reqs_sync):
+            self.assertEqual(r_a.output_token_ids, r_s.output_token_ids)
+
+        reqs_spec = [
+            GenerationRequest(rid, list(p), SamplingParams(max_new_tokens=n, ignore_eos=True))
+            for rid, p, n in specs
+        ]
+        eng_spec = PagedLLMEngine(
+            model,
+            num_blocks=64,
+            block_size=16,
+            max_num_seqs=2,
+            enable_prefix_caching=False,
+            speculative_draft_tokens=4,
+            use_triton=True,
+            use_cuda_graph=True,
+        )
+        eng_spec.generate(reqs_spec)
+        self.assertEqual(eng_spec.block_manager.allocator.num_active_blocks, 0)
+        for r_a, r_sp in zip(reqs_async, reqs_spec):
+            self.assertEqual(r_a.output_token_ids, r_sp.output_token_ids)
 
 
 if __name__ == "__main__":

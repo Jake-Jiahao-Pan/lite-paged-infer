@@ -213,6 +213,51 @@ class TestInt8KVCacheAndFlashDecode(unittest.TestCase):
         for r1, r2 in zip(reqs_pt_had, reqs_tr_had):
             self.assertEqual(r1.output_token_ids, r2.output_token_ids)
 
+        # 5. Verify FP16 CUDA int8_had fused Hadamard kernel + folded o_proj + FULL/Piecewise CUDA Graphs
+        cfg_fp16 = ModelConfig(
+            vocab_size=256,
+            hidden_size=256,
+            intermediate_size=512,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=256,
+        )
+        model_had16 = DecoderCausalLM.from_random(cfg_fp16, device="cuda", dtype=torch.float16, seed=55)
+        reqs_had16_pt = [
+            GenerationRequest(rid, list(p), SamplingParams(max_new_tokens=n, ignore_eos=True))
+            for rid, p, n in specs
+        ]
+        reqs_had16_tr = [
+            GenerationRequest(rid, list(p), SamplingParams(max_new_tokens=n, ignore_eos=True))
+            for rid, p, n in specs
+        ]
+        PagedLLMEngine(
+            model_had16,
+            num_blocks=64,
+            block_size=16,
+            max_num_seqs=2,
+            kv_dtype=torch.float16,
+            kv_quant="int8_had",
+            use_triton=False,
+        ).generate(reqs_had16_pt)
+        eng_had16 = PagedLLMEngine(
+            model_had16,
+            num_blocks=64,
+            block_size=16,
+            max_num_seqs=2,
+            kv_dtype=torch.float16,
+            kv_quant="int8_had",
+            use_triton=True,
+            use_flash_decoding=True,
+            use_cuda_graph=True,
+        )
+        eng_had16.generate(reqs_had16_tr)
+        self.assertTrue(eng_had16._had_folded_triton)
+        self.assertGreaterEqual(len(eng_had16._piecewise_graphs), 1)
+        for r1, r2 in zip(reqs_had16_pt, reqs_had16_tr):
+            self.assertEqual(r1.output_token_ids, r2.output_token_ids)
+
 
 if __name__ == "__main__":
     unittest.main()

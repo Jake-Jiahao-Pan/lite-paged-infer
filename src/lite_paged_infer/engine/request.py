@@ -89,6 +89,29 @@ class GenerationRequest:
         return False
 
 
+def find_prompt_lookup_draft(
+    token_ids: list[int],
+    max_draft_len: int,
+    ngram_sizes: tuple[int, ...] = (3, 2),
+) -> list[int]:
+    """Find a deterministic suffix n-gram match inside prior tokens for lossless speculative drafting."""
+    n_tok = len(token_ids)
+    if max_draft_len <= 0 or n_tok < 3:
+        return []
+    for n in ngram_sizes:
+        if n_tok <= n:
+            continue
+        needle = token_ids[n_tok - n :]
+        first = needle[0]
+        # Scan backwards from the most recent prior window for cache-hot recency match.
+        for start in range(n_tok - n - 1, -1, -1):
+            if token_ids[start] == first and token_ids[start : start + n] == needle:
+                end = min(n_tok - 1, start + n + max_draft_len)
+                if end > start + n:
+                    return token_ids[start + n : end]
+    return []
+
+
 @dataclass
 class RequestMetrics:
     """Per-request serving latency metrics."""

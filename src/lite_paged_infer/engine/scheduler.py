@@ -3,7 +3,11 @@ from __future__ import annotations
 from collections import deque
 from dataclasses import dataclass, field
 
-from lite_paged_infer.engine.request import GenerationRequest, RequestStatus
+from lite_paged_infer.engine.request import (
+    GenerationRequest,
+    RequestStatus,
+    find_prompt_lookup_draft,
+)
 from lite_paged_infer.kv_cache.block_manager import BlockManager
 
 
@@ -14,6 +18,7 @@ class SchedulerConfig:
     max_num_seqs: int = 32
     max_num_batched_tokens: int = 2048
     enable_chunked_prefill: bool = True
+    speculative_draft_tokens: int = 0
 
 
 @dataclass
@@ -24,6 +29,7 @@ class ScheduledChunk:
     num_tokens: int
     is_prefill: bool
     will_sample: bool
+    draft_tokens: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -79,8 +85,22 @@ class ContinuousBatchScheduler:
                 raise RuntimeError(f"Sequence {req.request_id} has invalid remaining={remaining}")
 
             is_decode = remaining == 1 and req.output_len > 0
+            draft_tokens: list[int] = []
             if is_decode:
-                req_tokens = 1
+                if (
+                    self.config.speculative_draft_tokens > 0
+                    and req.sampling_params.temperature <= 0.0
+                    and token_budget >= 2
+                ):
+                    rem_out = req.sampling_params.max_new_tokens - req.output_len
+                    if rem_out > 1:
+                        max_d = min(
+                            self.config.speculative_draft_tokens,
+                            rem_out - 1,
+                            token_budget - 1,
+                        )
+                        draft_tokens = find_prompt_lookup_draft(all_tokens, max_d)
+                req_tokens = 1 + len(draft_tokens)
             elif self.config.enable_chunked_prefill:
                 req_tokens = min(remaining, token_budget)
             else:
@@ -94,6 +114,11 @@ class ContinuousBatchScheduler:
 
             target_len = computed + req_tokens
             while not self.block_manager.can_append_tokens(req.request_id, target_len):
+                if draft_tokens:
+                    draft_tokens = []
+                    req_tokens = 1
+                    target_len = computed + 1
+                    continue
                 # Evict the newest lower-priority running sequence to reclaim KV blocks.
                 if len(self.running) - 1 > idx:
                     victim = self.running.pop()
@@ -109,14 +134,16 @@ class ContinuousBatchScheduler:
                         f"too small to hold single sequence {req.request_id} (len={target_len})."
                     )
 
-            will_sample = target_len == len(all_tokens)
+            is_pure_decode = is_decode and not draft_tokens
+            will_sample = (computed + 1 == len(all_tokens)) if draft_tokens else (target_len == len(all_tokens))
             chunk = ScheduledChunk(
                 request=req,
                 num_tokens=req_tokens,
-                is_prefill=not is_decode,
+                is_prefill=not is_pure_decode,
                 will_sample=will_sample,
+                draft_tokens=draft_tokens,
             )
-            if is_decode:
+            if is_pure_decode:
                 output.decode_chunks.append(chunk)
             else:
                 output.prefill_chunks.append(chunk)

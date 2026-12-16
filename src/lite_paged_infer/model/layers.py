@@ -9,12 +9,27 @@ import torch.nn.functional as F
 
 from lite_paged_infer.kernels import (
     TRITON_AVAILABLE,
+    quantize_weight_int8_per_channel,
     triton_fused_qkv_rope_and_kv_write,
     triton_rms_norm,
     triton_silu_and_mul,
+    triton_w8a16_linear,
 )
 from lite_paged_infer.kv_cache.cache_pool import get_hadamard_matrix, paged_attention_varlen
 from lite_paged_infer.model.config import ModelConfig
+
+
+def _linear_op(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    bias: torch.Tensor | None = None,
+    w8: torch.Tensor | None = None,
+    w8_s: torch.Tensor | None = None,
+) -> torch.Tensor:
+    if w8 is not None and w8_s is not None and w8.device == x.device:
+        return triton_w8a16_linear(x, w8, w8_s, bias=bias)
+    assert weight is not None
+    return F.linear(x, weight, bias)
 
 if TYPE_CHECKING:
     from lite_paged_infer.kv_cache.cache_pool import (
@@ -133,7 +148,7 @@ def apply_rotary_emb(
 
 
 class SwiGLU(nn.Module):
-    """SwiGLU Feed-Forward Network supporting packed single-GEMM + Triton SwiGLU."""
+    """SwiGLU Feed-Forward Network supporting packed single-GEMM + Triton SwiGLU & W8A16."""
 
     def __init__(self, hidden_size: int, intermediate_size: int) -> None:
         super().__init__()
@@ -141,13 +156,23 @@ class SwiGLU(nn.Module):
         self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
         self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
         self._gate_up_weight: torch.Tensor | None = None
+        self._gate_up_w8: torch.Tensor | None = None
+        self._gate_up_s: torch.Tensor | None = None
+        self._down_w8: torch.Tensor | None = None
+        self._down_s: torch.Tensor | None = None
         self.register_load_state_dict_post_hook(self._invalidate_fused_weights)
 
     @staticmethod
     def _invalidate_fused_weights(module: "SwiGLU", _incompatible: object) -> None:
         module._gate_up_weight = None
+        module._gate_up_w8 = None
+        module._gate_up_s = None
+        module._down_w8 = None
+        module._down_s = None
 
     def pack_fused_weights(self) -> None:
+        if self._gate_up_w8 is not None:
+            return
         w_g = self.gate_proj.weight.data
         w_u = self.up_proj.weight.data
         if (
@@ -164,17 +189,33 @@ class SwiGLU(nn.Module):
         self.gate_proj.weight.data = fused[:inter]
         self.up_proj.weight.data = fused[inter:]
 
+    def quantize_weights_int8(self) -> None:
+        """Convert Gate+Up and Down linear weights in-place to per-channel W8A16."""
+        if self._gate_up_w8 is not None:
+            return
+        self.pack_fused_weights()
+        assert self._gate_up_weight is not None
+        assert self.down_proj.weight is not None
+        self._gate_up_w8, self._gate_up_s = quantize_weight_int8_per_channel(self._gate_up_weight)
+        self._down_w8, self._down_s = quantize_weight_int8_per_channel(self.down_proj.weight.data)
+        self._gate_up_weight = None
+        self.gate_proj.register_parameter("weight", None)
+        self.up_proj.register_parameter("weight", None)
+        self.down_proj.register_parameter("weight", None)
+
     def forward(self, x: torch.Tensor, use_triton: bool = False) -> torch.Tensor:
-        if (
+        if self._gate_up_w8 is not None or (
             self._gate_up_weight is not None
             and self._gate_up_weight.device == x.device
             and self._gate_up_weight.dtype == x.dtype
         ):
-            gu = F.linear(x, self._gate_up_weight)
+            gu = _linear_op(x, self._gate_up_weight, None, self._gate_up_w8, self._gate_up_s)
             if use_triton and TRITON_AVAILABLE and x.is_cuda:
-                return self.down_proj(triton_silu_and_mul(gu))
-            gate, up = gu.chunk(2, dim=-1)
-            return self.down_proj(F.silu(gate) * up)
+                act = triton_silu_and_mul(gu)
+            else:
+                gate, up = gu.chunk(2, dim=-1)
+                act = F.silu(gate) * up
+            return _linear_op(act, self.down_proj.weight, None, self._down_w8, self._down_s)
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 
@@ -205,14 +246,30 @@ class CausalSelfAttention(nn.Module):
         self.o_proj = nn.Linear(self.q_dim, config.hidden_size, bias=False)
         self._qkv_weight: torch.Tensor | None = None
         self._qkv_bias: torch.Tensor | None = None
+        self._qkv_w8: torch.Tensor | None = None
+        self._qkv_s: torch.Tensor | None = None
+        self._o_w8: torch.Tensor | None = None
+        self._o_s: torch.Tensor | None = None
+        self._o_weight_had: torch.Tensor | None = None
+        self._o_w8_had: torch.Tensor | None = None
+        self._o_s_had: torch.Tensor | None = None
         self.register_load_state_dict_post_hook(self._invalidate_fused_weights)
 
     @staticmethod
     def _invalidate_fused_weights(module: "CausalSelfAttention", _incompatible: object) -> None:
         module._qkv_weight = None
         module._qkv_bias = None
+        module._qkv_w8 = None
+        module._qkv_s = None
+        module._o_w8 = None
+        module._o_s = None
+        module._o_weight_had = None
+        module._o_w8_had = None
+        module._o_s_had = None
 
     def pack_fused_weights(self) -> None:
+        if self._qkv_w8 is not None:
+            return
         w_q = self.q_proj.weight.data
         if (
             self._qkv_weight is not None
@@ -240,6 +297,56 @@ class CausalSelfAttention(nn.Module):
         else:
             self._qkv_bias = None
 
+    def prepare_hadamard_o_proj(self, enable: bool) -> None:
+        """Pre-fold Walsh-Hadamard rotation H_D into o_proj so INT8-Had skips runtime V^T H."""
+        if not enable:
+            self._o_weight_had = None
+            self._o_w8_had = None
+            self._o_s_had = None
+            return
+        if self._o_w8_had is not None or self._o_weight_had is not None:
+            return
+        if self.o_proj.weight is not None:
+            w_o = self.o_proj.weight.data
+        elif self._o_w8 is not None and self._o_s is not None:
+            w_o = self._o_w8.to(dtype=self._o_s.dtype) * self._o_s[:, None]
+        else:
+            return
+        h_mat = get_hadamard_matrix(self.head_dim, w_o.device, w_o.dtype)
+        w_had = torch.matmul(w_o.view(-1, self.num_heads, self.head_dim), h_mat).reshape(w_o.shape).contiguous()
+        if self._o_w8 is not None:
+            self._o_w8_had, self._o_s_had = quantize_weight_int8_per_channel(w_had)
+            self._o_weight_had = None
+        else:
+            self._o_weight_had = w_had
+
+    def quantize_weights_int8(self) -> None:
+        """Convert QKV and O_proj linear weights in-place to per-channel W8A16."""
+        if self._qkv_w8 is not None:
+            return
+        self.pack_fused_weights()
+        assert self._qkv_weight is not None
+        assert self.o_proj.weight is not None
+        self._qkv_w8, self._qkv_s = quantize_weight_int8_per_channel(self._qkv_weight)
+        self._o_w8, self._o_s = quantize_weight_int8_per_channel(self.o_proj.weight.data)
+        if self._o_weight_had is not None:
+            self._o_w8_had, self._o_s_had = quantize_weight_int8_per_channel(self._o_weight_had)
+            self._o_weight_had = None
+        self._qkv_weight = None
+        self.q_proj.register_parameter("weight", None)
+        self.k_proj.register_parameter("weight", None)
+        self.v_proj.register_parameter("weight", None)
+        self.o_proj.register_parameter("weight", None)
+
+    def _has_had_folded_o(self) -> bool:
+        return self._o_w8_had is not None or self._o_weight_had is not None
+
+    def project_o(self, attn_out: torch.Tensor, use_had_folded: bool = False) -> torch.Tensor:
+        x = attn_out.reshape(attn_out.shape[0], self.q_dim)
+        if use_had_folded and self._has_had_folded_o():
+            return _linear_op(x, self._o_weight_had, None, self._o_w8_had, self._o_s_had)
+        return _linear_op(x, self.o_proj.weight, None, self._o_w8, self._o_s)
+
     def _project_qkv(
         self,
         hidden_states: torch.Tensor,
@@ -248,12 +355,12 @@ class CausalSelfAttention(nn.Module):
         cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         lead_shape = hidden_states.shape[:-1]
-        if (
+        if self._qkv_w8 is not None or (
             self._qkv_weight is not None
             and self._qkv_weight.device == hidden_states.device
             and self._qkv_weight.dtype == hidden_states.dtype
         ):
-            qkv = F.linear(hidden_states, self._qkv_weight, self._qkv_bias)
+            qkv = _linear_op(hidden_states, self._qkv_weight, self._qkv_bias, self._qkv_w8, self._qkv_s)
             q_flat, k_flat, v_flat = qkv.split([self.q_dim, self.kv_dim, self.kv_dim], dim=-1)
             q = q_flat.view(*lead_shape, self.num_heads, self.head_dim)
             k = k_flat.view(*lead_shape, self.num_kv_heads, self.head_dim)
@@ -300,7 +407,7 @@ class CausalSelfAttention(nn.Module):
             out = F.scaled_dot_product_attention(q, k, v, attn_mask=attention_mask, scale=self.scale)
 
         out = out.transpose(1, 2).contiguous().view(bsz, seq_len, self.num_heads * self.head_dim)
-        return self.o_proj(out)
+        return _linear_op(out, self.o_proj.weight, None, self._o_w8, self._o_s)
 
     def forward_static_cache(
         self,
@@ -342,7 +449,24 @@ class CausalSelfAttention(nn.Module):
 
         out = F.scaled_dot_product_attention(q_t, k_t, v_t, attn_mask=safe_mask, scale=self.scale)
         out = out.transpose(1, 2).contiguous().view(bsz, q_len, self.num_heads * self.head_dim)
-        return self.o_proj(out)
+        return _linear_op(out, self.o_proj.weight, None, self._o_w8, self._o_s)
+
+    def can_triton_fused_qkv(self, hidden_states: torch.Tensor, paged_pool: PagedKVCachePool) -> bool:
+        has_qkv = self._qkv_w8 is not None or (
+            self._qkv_weight is not None
+            and self._qkv_weight.device == hidden_states.device
+            and self._qkv_weight.dtype == hidden_states.dtype
+        )
+        if not (has_qkv and TRITON_AVAILABLE and hidden_states.is_cuda):
+            return False
+        if paged_pool.kv_quant != "int8_had":
+            return True
+        return (
+            hidden_states.dtype in (torch.float16, torch.bfloat16)
+            and self.head_dim >= 32
+            and paged_pool.num_scale_groups > 1
+            and self._has_had_folded_o()
+        )
 
     def project_qkv_rope_write_triton(
         self,
@@ -353,11 +477,15 @@ class CausalSelfAttention(nn.Module):
         slot_mapping: torch.Tensor,
         out_q: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Run single-GEMM QKV projection + fused Triton RoPE and KV block scatter."""
-        assert self._qkv_weight is not None
-        qkv = F.linear(hidden_states, self._qkv_weight, self._qkv_bias)
+        """Run single-GEMM QKV projection + fused Triton RoPE, optional Hadamard & KV scatter."""
+        qkv = _linear_op(hidden_states, self._qkv_weight, self._qkv_bias, self._qkv_w8, self._qkv_s)
         k_scales = paged_pool.k_scales[self.layer_idx] if paged_pool.k_scales is not None else None
         v_scales = paged_pool.v_scales[self.layer_idx] if paged_pool.v_scales is not None else None
+        had_mat = (
+            get_hadamard_matrix(self.head_dim, qkv.device, qkv.dtype)
+            if paged_pool.kv_quant == "int8_had"
+            else None
+        )
         return triton_fused_qkv_rope_and_kv_write(
             qkv=qkv,
             cos=cos,
@@ -370,6 +498,8 @@ class CausalSelfAttention(nn.Module):
             head_dim=self.head_dim,
             k_scales=k_scales,
             v_scales=v_scales,
+            hadamard_mat=had_mat,
+            group_size=paged_pool.quant_group_size,
             out_q=out_q,
         )
 
@@ -389,15 +519,8 @@ class CausalSelfAttention(nn.Module):
         k_scales = paged_pool.k_scales[self.layer_idx] if paged_pool.k_scales is not None else None
         v_scales = paged_pool.v_scales[self.layer_idx] if paged_pool.v_scales is not None else None
 
-        if (
-            use_triton
-            and TRITON_AVAILABLE
-            and hidden_states.is_cuda
-            and not is_had
-            and self._qkv_weight is not None
-            and self._qkv_weight.device == hidden_states.device
-            and self._qkv_weight.dtype == hidden_states.dtype
-        ):
+        used_fused_had = False
+        if use_triton and self.can_triton_fused_qkv(hidden_states, paged_pool):
             cos, sin = (
                 cos_sin
                 if cos_sin is not None
@@ -410,6 +533,7 @@ class CausalSelfAttention(nn.Module):
                 paged_pool=paged_pool,
                 slot_mapping=batch_meta.slot_mapping,
             )
+            used_fused_had = is_had
         else:
             q, k, v = self._project_qkv(hidden_states, position_ids, rotary_emb, cos_sin=cos_sin)
             if is_had:
@@ -430,8 +554,9 @@ class CausalSelfAttention(nn.Module):
             v_scales=v_scales,
             use_flash_decoding=use_flash_decoding,
         )
+        if used_fused_had:
+            return self.project_o(attn_out, use_had_folded=True)
         if is_had:
             h_mat = get_hadamard_matrix(self.head_dim, attn_out.device, attn_out.dtype)
             attn_out = attn_out @ h_mat
-        attn_out = attn_out.reshape(hidden_states.shape[0], self.q_dim)
-        return self.o_proj(attn_out)
+        return self.project_o(attn_out, use_had_folded=False)

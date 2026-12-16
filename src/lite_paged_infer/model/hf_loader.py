@@ -20,13 +20,16 @@ def load_hf_state_dict(
     if not safetensor_files:
         raise FileNotFoundError(f"No .safetensors files found in {model_path}")
     state_dict: dict[str, torch.Tensor] = {}
-    dev_str = str(device)
+    target_device = torch.device(device)
     for file in safetensor_files:
-        with safe_open(str(file), framework="pt", device=dev_str) as handle:
+        # Read lazily via host mmap first so BF16->FP16 cast never doubles GPU allocation on WSL/WDDM.
+        with safe_open(str(file), framework="pt", device="cpu") as handle:
             for key in handle.keys():
                 tensor = handle.get_tensor(key)
                 if dtype is not None and tensor.dtype != dtype:
-                    tensor = tensor.to(dtype=dtype)
+                    tensor = tensor.to(device=target_device, dtype=dtype)
+                elif tensor.device != target_device:
+                    tensor = tensor.to(device=target_device)
                 state_dict[key] = tensor
     return state_dict
 

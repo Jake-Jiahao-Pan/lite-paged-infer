@@ -1,5 +1,6 @@
 from lite_paged_infer.kernels.triton_fused_ops import (
     triton_fused_qkv_rope_and_kv_write,
+    triton_patch_next_input_ids,
     triton_silu_and_mul,
 )
 from lite_paged_infer.kernels.triton_rmsnorm import (
@@ -13,6 +14,10 @@ from lite_paged_infer.kernels.triton_paged_attention import (
     triton_paged_decode_attention,
     triton_paged_prefill_attention,
 )
+from lite_paged_infer.kernels.triton_w8a16 import (
+    quantize_weight_int8_per_channel,
+    triton_w8a16_linear,
+)
 
 __all__ = [
     "TRITON_AVAILABLE",
@@ -21,7 +26,10 @@ __all__ = [
     "triton_fused_add_rms_norm_inplace",
     "triton_silu_and_mul",
     "triton_fused_qkv_rope_and_kv_write",
+    "triton_patch_next_input_ids",
     "choose_flash_decode_splits",
     "triton_paged_prefill_attention",
     "triton_paged_decode_attention",
+    "quantize_weight_int8_per_channel",
+    "triton_w8a16_linear",
 ]

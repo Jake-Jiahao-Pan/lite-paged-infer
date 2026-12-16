@@ -5,9 +5,19 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn as nn
 
-from lite_paged_infer.kernels import TRITON_AVAILABLE, triton_fused_add_rms_norm_inplace
+from lite_paged_infer.kernels import (
+    TRITON_AVAILABLE,
+    quantize_weight_int8_per_channel,
+    triton_fused_add_rms_norm_inplace,
+)
 from lite_paged_infer.model.config import ModelConfig
-from lite_paged_infer.model.layers import CausalSelfAttention, RMSNorm, RotaryEmbedding, SwiGLU
+from lite_paged_infer.model.layers import (
+    CausalSelfAttention,
+    RMSNorm,
+    RotaryEmbedding,
+    SwiGLU,
+    _linear_op,
+)
 
 if TYPE_CHECKING:
     from lite_paged_infer.kv_cache.cache_pool import (
@@ -148,6 +158,19 @@ class DecoderModel(nn.Module):
             max_position_embeddings=config.max_position_embeddings,
             base=config.rope_theta,
         )
+        self._embed_w8: torch.Tensor | None = None
+        self._embed_s: torch.Tensor | None = None
+
+    @property
+    def activation_dtype(self) -> torch.dtype:
+        return self.norm.weight.dtype
+
+    def embed_tokens_lookup(self, input_ids: torch.Tensor) -> torch.Tensor:
+        if self._embed_w8 is not None and self._embed_s is not None:
+            return self._embed_w8[input_ids].to(self._embed_s.dtype) * self._embed_s[
+                input_ids
+            ].unsqueeze(-1)
+        return self.embed_tokens(input_ids)
 
     def forward_dense(
         self,
@@ -163,7 +186,7 @@ class DecoderModel(nn.Module):
                 .expand(bsz, seq_len)
             )
         cos_sin = self.rotary_emb.get_cos_sin(position_ids)
-        hidden_states = self.embed_tokens(input_ids)
+        hidden_states = self.embed_tokens_lookup(input_ids)
         for layer in self.layers:
             hidden_states = layer.forward_dense(
                 hidden_states,
@@ -196,7 +219,7 @@ class DecoderModel(nn.Module):
         has_valid_key = attn_mask.any(dim=-1, keepdim=True)
         safe_mask = torch.where(has_valid_key, attn_mask, torch.ones_like(attn_mask))
 
-        hidden_states = self.embed_tokens(input_ids)
+        hidden_states = self.embed_tokens_lookup(input_ids)
         for layer in self.layers:
             hidden_states = layer.forward_static_cache(
                 hidden_states,
@@ -220,7 +243,7 @@ class DecoderModel(nn.Module):
         use_triton: bool = False,
         use_flash_decoding: bool = True,
     ) -> torch.Tensor:
-        hidden_states = self.embed_tokens(input_ids)
+        hidden_states = self.embed_tokens_lookup(input_ids)
         cos_sin = self.rotary_emb.get_cos_sin(
             position_ids,
             max_pos_hint=batch_meta.max_pos_hint,
@@ -262,7 +285,7 @@ class DecoderModel(nn.Module):
         out_sin: torch.Tensor,
     ) -> None:
         """Piecewise CUDA Graph head segment: Embed + RoPE + Layer-0 Norm + QKV/RoPE/KVWrite."""
-        hidden = self.embed_tokens(input_ids)
+        hidden = self.embed_tokens_lookup(input_ids)
         out_residual.copy_(hidden)
         cos, sin = self.rotary_emb.get_cos_sin(
             position_ids, max_pos_hint=max_pos_hint, dtype=hidden.dtype
@@ -285,11 +308,12 @@ class DecoderModel(nn.Module):
         slot_mapping: torch.Tensor,
         paged_pool: PagedKVCachePool,
         out_q: torch.Tensor,
+        had_folded: bool = False,
     ) -> None:
         """Piecewise CUDA Graph mid segment: Layer i post-attn + Layer i+1 pre-attn."""
         cur = self.layers[layer_idx]
         nxt = self.layers[layer_idx + 1]
-        attn_proj = cur.self_attn.o_proj(attn_out.reshape(attn_out.shape[0], cur.self_attn.q_dim))
+        attn_proj = cur.self_attn.project_o(attn_out, use_had_folded=had_folded)
         mlp_in, _ = triton_fused_add_rms_norm_inplace(
             attn_proj,
             residual,
@@ -312,10 +336,11 @@ class DecoderModel(nn.Module):
         attn_out: torch.Tensor,
         residual: torch.Tensor,
         out_hidden: torch.Tensor,
+        had_folded: bool = False,
     ) -> None:
         """Piecewise CUDA Graph tail segment: Final layer post-attn + final RMSNorm."""
         last = self.layers[-1]
-        attn_proj = last.self_attn.o_proj(attn_out.reshape(attn_out.shape[0], last.self_attn.q_dim))
+        attn_proj = last.self_attn.project_o(attn_out, use_had_folded=had_folded)
         mlp_in, _ = triton_fused_add_rms_norm_inplace(
             attn_proj,
             residual,
@@ -339,6 +364,9 @@ class DecoderCausalLM(nn.Module):
         super().__init__()
         self.config = config
         self.model = DecoderModel(config)
+        self.weight_quant = "none"
+        self._lm_head_w8: torch.Tensor | None = None
+        self._lm_head_s: torch.Tensor | None = None
         if config.tie_word_embeddings:
             self.lm_head = nn.Linear(config.hidden_size, config.vocab_size, bias=False, device="meta")
             self.lm_head.weight = self.model.embed_tokens.weight
@@ -351,8 +379,35 @@ class DecoderCausalLM(nn.Module):
             layer.self_attn.pack_fused_weights()
             layer.mlp.pack_fused_weights()
 
+    def prepare_hadamard_o_proj(self, enable: bool) -> None:
+        """Pre-fold Walsh-Hadamard rotation into o_proj weights for zero-overhead INT8-Had."""
+        for layer in self.model.layers:
+            layer.self_attn.prepare_hadamard_o_proj(enable)
+
+    def quantize_weights_int8(self) -> None:
+        """Convert linear and LM head weights in-place to per-channel W8A16, freeing FP16 copies."""
+        if self.weight_quant == "int8":
+            return
+        self.pack_fused_weights()
+        for layer in self.model.layers:
+            layer.self_attn.quantize_weights_int8()
+            layer.mlp.quantize_weights_int8()
+
+        assert self.lm_head.weight is not None
+        tied = (
+            self.config.tie_word_embeddings
+            and self.lm_head.weight is self.model.embed_tokens.weight
+        )
+        self._lm_head_w8, self._lm_head_s = quantize_weight_int8_per_channel(self.lm_head.weight.data)
+        self.lm_head.register_parameter("weight", None)
+        if tied:
+            self.model._embed_w8 = self._lm_head_w8
+            self.model._embed_s = self._lm_head_s
+            self.model.embed_tokens.register_parameter("weight", None)
+        self.weight_quant = "int8"
+
     def compute_logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.lm_head(hidden_states)
+        return _linear_op(hidden_states, self.lm_head.weight, None, self._lm_head_w8, self._lm_head_s)
 
     @torch.inference_mode()
     def forward(

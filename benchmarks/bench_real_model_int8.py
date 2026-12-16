@@ -66,6 +66,82 @@ def _load_wikitext2_tokens(
 
 
 @torch.inference_mode()
+def _eval_single_mode_ppl(
+    model,
+    token_stream: list[int],
+    seq_len: int,
+    prefix_warmup: int,
+    kv_quant: str,
+    use_triton: bool,
+) -> dict:
+    num_seqs = len(token_stream) // seq_len
+    nll_sum = 0.0
+    n_tokens = 0
+    logits_cache: list[torch.Tensor] = []
+
+    for s_idx in range(num_seqs):
+        seq = token_stream[s_idx * seq_len : (s_idx + 1) * seq_len]
+        num_blocks = (seq_len + 15) // 16 + 4
+        pool = PagedKVCachePool(
+            model.config,
+            num_blocks=num_blocks,
+            block_size=16,
+            device="cuda",
+            dtype=torch.float16,
+            kv_quant=kv_quant,
+        )
+        bm = BlockManager(num_blocks=num_blocks, block_size=16, enable_prefix_caching=False)
+        bm.allocate_sequence("eval", seq)
+
+        slots_p = bm.prepare_slots("eval", seq, prefix_warmup)
+        inp_p = torch.tensor(seq[:prefix_warmup], device="cuda", dtype=torch.long)
+        pos_p = torch.arange(prefix_warmup, device="cuda", dtype=torch.long)
+        meta_p = PagedBatchMetadata(
+            slot_mapping=torch.tensor(slots_p, device="cuda", dtype=torch.long),
+            sample_indices=torch.tensor([prefix_warmup - 1], device="cuda", dtype=torch.long),
+            prefill_q_lens=[prefix_warmup],
+            prefill_kv_lens=[prefix_warmup],
+            prefill_block_tables=torch.tensor([bm.get_block_ids("eval")], device="cuda", dtype=torch.long),
+            decode_block_tables=torch.empty((0, 0), device="cuda", dtype=torch.long),
+            decode_context_lens=torch.empty((0,), device="cuda", dtype=torch.long),
+        )
+        logits = model.forward_paged(inp_p, pos_p, pool, meta_p, use_triton=use_triton)
+
+        for step in range(prefix_warmup, seq_len):
+            target = seq[step]
+            log_probs = F.log_softmax(logits[0].float(), dim=-1)
+            nll_sum += float(-log_probs[target].item())
+            n_tokens += 1
+            if s_idx == 0:
+                logits_cache.append(logits[0].detach().cpu())
+
+            if step + 1 < seq_len:
+                slots_d = bm.prepare_slots("eval", seq, 1)
+                inp_d = torch.tensor([target], device="cuda", dtype=torch.long)
+                pos_d = torch.tensor([step], device="cuda", dtype=torch.long)
+                meta_d = PagedBatchMetadata(
+                    slot_mapping=torch.tensor(slots_d, device="cuda", dtype=torch.long),
+                    sample_indices=torch.tensor([0], device="cuda", dtype=torch.long),
+                    prefill_q_lens=[],
+                    prefill_kv_lens=[],
+                    prefill_block_tables=torch.empty((0, 0), device="cuda", dtype=torch.long),
+                    decode_block_tables=torch.tensor([bm.get_block_ids("eval")], device="cuda", dtype=torch.long),
+                    decode_context_lens=torch.tensor([step + 1], device="cuda", dtype=torch.long),
+                )
+                logits = model.forward_paged(inp_d, pos_d, pool, meta_d, use_triton=use_triton)
+
+    mean_nll = nll_sum / n_tokens
+    return {
+        "num_sequences": num_seqs,
+        "evaluated_tokens": n_tokens,
+        "mean_nll": round(mean_nll, 5),
+        "perplexity": round(math.exp(mean_nll), 4),
+        "kv_pool_mb_per_seq": round(pool.allocated_bytes() / (1024.0 * 1024.0), 4),
+        "_seq0_logits": logits_cache,
+    }
+
+
+@torch.inference_mode()
 def evaluate_autoregressive_ppl(
     model,
     token_stream: list[int],
@@ -73,77 +149,27 @@ def evaluate_autoregressive_ppl(
     prefix_warmup: int = 32,
     use_triton: bool = True,
 ) -> dict:
-    """Evaluate teacher-forced autoregressive PPL step-by-step across FP16, INT8, and INT8-Had KV."""
+    """Evaluate teacher-forced autoregressive PPL across FP16, INT8, INT8-Had KV and W8A16."""
     num_seqs = len(token_stream) // seq_len
     if num_seqs == 0:
         raise ValueError("token_stream shorter than seq_len")
 
     results: dict[str, dict] = {}
     for kv_quant in ("none", "int8", "int8_had"):
-        nll_sum = 0.0
-        n_tokens = 0
-        logits_cache: list[torch.Tensor] = []
+        model.prepare_hadamard_o_proj(kv_quant == "int8_had")
+        results[kv_quant] = _eval_single_mode_ppl(
+            model, token_stream, seq_len, prefix_warmup, kv_quant, use_triton
+        )
 
-        for s_idx in range(num_seqs):
-            seq = token_stream[s_idx * seq_len : (s_idx + 1) * seq_len]
-            num_blocks = (seq_len + 15) // 16 + 4
-            pool = PagedKVCachePool(
-                model.config,
-                num_blocks=num_blocks,
-                block_size=16,
-                device="cuda",
-                dtype=torch.float16,
-                kv_quant=kv_quant,
-            )
-            bm = BlockManager(num_blocks=num_blocks, block_size=16, enable_prefix_caching=False)
-            bm.allocate_sequence("eval", seq)
-
-            slots_p = bm.prepare_slots("eval", seq, prefix_warmup)
-            inp_p = torch.tensor(seq[:prefix_warmup], device="cuda", dtype=torch.long)
-            pos_p = torch.arange(prefix_warmup, device="cuda", dtype=torch.long)
-            meta_p = PagedBatchMetadata(
-                slot_mapping=torch.tensor(slots_p, device="cuda", dtype=torch.long),
-                sample_indices=torch.tensor([prefix_warmup - 1], device="cuda", dtype=torch.long),
-                prefill_q_lens=[prefix_warmup],
-                prefill_kv_lens=[prefix_warmup],
-                prefill_block_tables=torch.tensor([bm.get_block_ids("eval")], device="cuda", dtype=torch.long),
-                decode_block_tables=torch.empty((0, 0), device="cuda", dtype=torch.long),
-                decode_context_lens=torch.empty((0,), device="cuda", dtype=torch.long),
-            )
-            logits = model.forward_paged(inp_p, pos_p, pool, meta_p, use_triton=use_triton)
-
-            for step in range(prefix_warmup, seq_len):
-                target = seq[step]
-                log_probs = F.log_softmax(logits[0].float(), dim=-1)
-                nll_sum += float(-log_probs[target].item())
-                n_tokens += 1
-                if s_idx == 0:
-                    logits_cache.append(logits[0].detach().cpu())
-
-                if step + 1 < seq_len:
-                    slots_d = bm.prepare_slots("eval", seq, 1)
-                    inp_d = torch.tensor([target], device="cuda", dtype=torch.long)
-                    pos_d = torch.tensor([step], device="cuda", dtype=torch.long)
-                    meta_d = PagedBatchMetadata(
-                        slot_mapping=torch.tensor(slots_d, device="cuda", dtype=torch.long),
-                        sample_indices=torch.tensor([0], device="cuda", dtype=torch.long),
-                        prefill_q_lens=[],
-                        prefill_kv_lens=[],
-                        prefill_block_tables=torch.empty((0, 0), device="cuda", dtype=torch.long),
-                        decode_block_tables=torch.tensor([bm.get_block_ids("eval")], device="cuda", dtype=torch.long),
-                        decode_context_lens=torch.tensor([step + 1], device="cuda", dtype=torch.long),
-                    )
-                    logits = model.forward_paged(inp_d, pos_d, pool, meta_d, use_triton=use_triton)
-
-        mean_nll = nll_sum / n_tokens
-        results[kv_quant] = {
-            "num_sequences": num_seqs,
-            "evaluated_tokens": n_tokens,
-            "mean_nll": round(mean_nll, 5),
-            "perplexity": round(math.exp(mean_nll), 4),
-            "kv_pool_mb_per_seq": round(pool.allocated_bytes() / (1024.0 * 1024.0), 4),
-            "_seq0_logits": logits_cache,
-        }
+    # Also evaluate W8A16 per-channel weight quantization (folded before quantization for INT8-Had)
+    model.prepare_hadamard_o_proj(True)
+    model.quantize_weights_int8()
+    results["w8a16"] = _eval_single_mode_ppl(
+        model, token_stream, seq_len, prefix_warmup, "none", use_triton
+    )
+    results["w8a16_had_kv"] = _eval_single_mode_ppl(
+        model, token_stream, seq_len, prefix_warmup, "int8_had", use_triton
+    )
 
     def _dist_metrics(ref_logits: list[torch.Tensor], cand_logits: list[torch.Tensor]) -> tuple[float, float]:
         cos_s: list[float] = []
@@ -157,14 +183,18 @@ def evaluate_autoregressive_ppl(
 
     i8_cos, i8_kl = _dist_metrics(results["none"]["_seq0_logits"], results["int8"]["_seq0_logits"])
     had_cos, had_kl = _dist_metrics(results["none"]["_seq0_logits"], results["int8_had"]["_seq0_logits"])
+    w8_cos, w8_kl = _dist_metrics(results["none"]["_seq0_logits"], results["w8a16"]["_seq0_logits"])
+    w8h_cos, w8h_kl = _dist_metrics(results["none"]["_seq0_logits"], results["w8a16_had_kv"]["_seq0_logits"])
 
-    for k in ("none", "int8", "int8_had"):
+    for k in ("none", "int8", "int8_had", "w8a16", "w8a16_had_kv"):
         results[k].pop("_seq0_logits")
 
     return {
         "fp16_kv": results["none"],
         "int8_kv": results["int8"],
         "int8_had_kv": results["int8_had"],
+        "w8a16": results["w8a16"],
+        "w8a16_had_kv": results["w8a16_had_kv"],
         "ppl_delta": round(results["int8"]["perplexity"] - results["none"]["perplexity"], 4),
         "ppl_relative_change_pct": round(
             (results["int8"]["perplexity"] / results["none"]["perplexity"] - 1.0) * 100.0, 3
@@ -177,6 +207,18 @@ def evaluate_autoregressive_ppl(
         ),
         "had_mean_logit_cosine_similarity": had_cos,
         "had_mean_kl_divergence": had_kl,
+        "w8a16_ppl_delta": round(results["w8a16"]["perplexity"] - results["none"]["perplexity"], 4),
+        "w8a16_ppl_relative_change_pct": round(
+            (results["w8a16"]["perplexity"] / results["none"]["perplexity"] - 1.0) * 100.0, 3
+        ),
+        "w8a16_mean_logit_cosine_similarity": w8_cos,
+        "w8a16_mean_kl_divergence": w8_kl,
+        "w8kv8had_ppl_delta": round(results["w8a16_had_kv"]["perplexity"] - results["none"]["perplexity"], 4),
+        "w8kv8had_ppl_relative_change_pct": round(
+            (results["w8a16_had_kv"]["perplexity"] / results["none"]["perplexity"] - 1.0) * 100.0, 3
+        ),
+        "w8kv8had_mean_logit_cosine_similarity": w8h_cos,
+        "w8kv8had_mean_kl_divergence": w8h_kl,
     }
 
 
@@ -289,22 +331,24 @@ def plot_real_eval(payload: dict, out_path: Path) -> None:
     fp_ppl = ppl["fp16_kv"]["perplexity"]
     i8_ppl = ppl["int8_kv"]["perplexity"]
     had_ppl = ppl["int8_had_kv"]["perplexity"]
+    w8_ppl = ppl["w8a16"]["perplexity"]
+    w8h_ppl = ppl["w8a16_had_kv"]["perplexity"]
 
-    ppls = [fp_ppl, i8_ppl, had_ppl]
+    ppls = [fp_ppl, w8_ppl, had_ppl, w8h_ppl, i8_ppl]
     bars1 = axes[0].bar(
-        ["FP16 KV", "INT8\n(per-head)", "INT8-Had\n(Hadamard+g16)"],
+        ["FP16\n(Baseline)", "W8A16\n(INT8 Wt)", "INT8-Had\n(KV)", "W8A16+\nINT8-Had", "INT8\n(per-head KV)"],
         ppls,
-        color=["#386cb0", "#e7298a", "#1b9e77"],
-        width=0.52,
+        color=["#386cb0", "#e6ab02", "#1b9e77", "#66a61e", "#e7298a"],
+        width=0.56,
         edgecolor="#222222",
         linewidth=0.7,
     )
     axes[0].set_ylim(0, max(ppls) * 1.25)
+    axes[0].tick_params(axis="x", labelsize=8)
     axes[0].set_ylabel("Autoregressive Perplexity (Lower is Better)")
     axes[0].set_title(
         f"Real Qwen2.5-0.5B-Instruct ({payload['dataset']})\n"
-        f"INT8={ppl['ppl_delta']:+.2f} ({ppl['ppl_relative_change_pct']:+.2f}%) | "
-        f"INT8-Had={ppl['had_ppl_delta']:+.2f} ({ppl['had_ppl_relative_change_pct']:+.2f}%)"
+        f"W8A16={ppl['w8a16_ppl_delta']:+.2f} | INT8-Had={ppl['had_ppl_delta']:+.2f} | INT8={ppl['ppl_delta']:+.2f}"
     )
     for bar, val in zip(bars1, ppls):
         axes[0].text(
@@ -373,10 +417,10 @@ def main() -> None:
         use_triton = TRITON_AVAILABLE
 
         dataset_name, token_stream = _load_wikitext2_tokens(tok, target_tokens=2048)
+        gen_res = evaluate_100_step_generation(model, tok, use_triton=use_triton)
         ppl_res = evaluate_autoregressive_ppl(
             model, token_stream, seq_len=256, prefix_warmup=32, use_triton=use_triton
         )
-        gen_res = evaluate_100_step_generation(model, tok, use_triton=use_triton)
 
         payload = {
             "model": Path(args.model_dir).name,

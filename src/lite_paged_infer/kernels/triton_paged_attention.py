@@ -714,12 +714,16 @@ if TRITON_AVAILABLE:
         tl.store(out_base + offs_d * stride_od, out, mask=d_mask)
 
 
+def _prev_pow2(n: int) -> int:
+    return 1 << (n.bit_length() - 1) if n >= 1 else 1
+
+
 def choose_flash_decode_splits(
     num_seqs: int,
     num_heads_in_grid: int,
     max_num_blocks: int,
 ) -> int:
-    """Select Split-K partitions balancing SM occupancy against Stage-2 reduction cost."""
+    """Select power-of-2 Split-K partitions balancing SM occupancy with zero mid-run JIT jitter."""
     if num_heads_in_grid <= 0 or num_seqs <= 0:
         return 1
     total_base_ctas = num_seqs * num_heads_in_grid
@@ -727,11 +731,11 @@ def choose_flash_decode_splits(
         return 1
     if total_base_ctas <= 14:
         target_ctas = 128
-        splits = min(16, target_ctas // max(1, total_base_ctas), max_num_blocks // 2)
-        return max(1, int(splits))
-    if total_base_ctas < 24 and max_num_blocks < 12:
-        return 1
-    return max(1, min(2, max_num_blocks // 4))
+        raw = min(16, target_ctas // max(1, total_base_ctas), max_num_blocks)
+        return max(1, _prev_pow2(int(raw)))
+    if total_base_ctas <= 36 and max_num_blocks >= 12:
+        return max(1, _prev_pow2(min(4, max_num_blocks // 3)))
+    return max(1, _prev_pow2(min(2, max_num_blocks // 4)))
 
 
 def _resolve_scale_groups(

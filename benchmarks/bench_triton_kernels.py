@@ -256,9 +256,9 @@ def benchmark_e2e_engine_triton() -> list[dict]:
                 use_cuda_graph=use_g,
             )
             if use_g:
-                # Warm up all decode CUDA graph buckets cleanly before timed serving run
+                # Warm up all decode & prefill Triton JIT variants and CUDA graph buckets
                 warm = [
-                    GenerationRequest(f"warm_{i}", [10, 11, 12, 13], SamplingParams(max_new_tokens=3, ignore_eos=True))
+                    GenerationRequest(f"warm_{i}", [10 + i] * 64, SamplingParams(max_new_tokens=3, ignore_eos=True))
                     for i in range(conc)
                 ]
                 eng.generate(warm)

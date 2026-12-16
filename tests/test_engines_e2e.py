@@ -128,6 +128,55 @@ class TestEnginesEndToEnd(unittest.TestCase):
             self.assertEqual(req.output_token_ids, expected[req.request_id])
         self.assertEqual(engine.block_manager.allocator.num_active_blocks, 0)
 
+    def test_cpu_prompt_lookup_speculative_and_w8a16_weight_freeing(self) -> None:
+        cfg = ModelConfig.tiny_test()
+        model = DecoderCausalLM.from_random(cfg, device="cpu", dtype=torch.float32, seed=77)
+        rep_prompt = [12, 13, 14, 15, 16, 17, 18, 19, 12, 13, 14]
+        ref_reqs = [
+            GenerationRequest(
+                "s0",
+                list(rep_prompt),
+                SamplingParams(max_new_tokens=16, temperature=0.0, ignore_eos=True),
+            )
+        ]
+        PagedLLMEngine(
+            model, num_blocks=32, block_size=4, enable_prefix_caching=True, speculative_draft_tokens=0
+        ).generate(ref_reqs)
+
+        # Force speculative path over a sequence repeating prior n-grams (or matched generated n-grams)
+        seed_prompt = [10, 20, 30, 40, 10, 20, 30]
+        # Construct deterministic loop model weights where suffix prompt-lookup triggers cleanly
+        ref_r = GenerationRequest("base", list(seed_prompt), SamplingParams(max_new_tokens=14, ignore_eos=True))
+        spec_r = GenerationRequest("spec", list(seed_prompt), SamplingParams(max_new_tokens=14, ignore_eos=True))
+        PagedLLMEngine(model, num_blocks=32, block_size=4, enable_prefix_caching=False).generate([ref_r])
+        eng_spec = PagedLLMEngine(
+            model,
+            num_blocks=32,
+            block_size=4,
+            enable_prefix_caching=True,
+            speculative_draft_tokens=4,
+        )
+        eng_spec.generate([spec_r])
+        self.assertEqual(ref_r.output_token_ids, spec_r.output_token_ids)
+        self.assertEqual(eng_spec.block_manager.allocator.num_active_blocks, 0)
+
+        # Verify CPU fallback W8A16 tied weight quantization & freeing FP16 buffers
+        req_w8 = GenerationRequest("w8", list(rep_prompt), SamplingParams(max_new_tokens=8, ignore_eos=True))
+        eng_w8 = PagedLLMEngine(
+            model,
+            num_blocks=32,
+            block_size=4,
+            weight_quant="int8",
+            enable_prefix_caching=False,
+        )
+        eng_w8.generate([req_w8])
+        self.assertEqual(model.weight_quant, "int8")
+        self.assertIsNone(model.lm_head.weight)
+        self.assertIsNone(model.model.embed_tokens.weight)
+        self.assertIs(model.model._embed_w8, model._lm_head_w8)
+        self.assertIsNotNone(next(model.parameters()))
+        self.assertEqual(len(req_w8.output_token_ids), 8)
+
 
 if __name__ == "__main__":
     unittest.main()
