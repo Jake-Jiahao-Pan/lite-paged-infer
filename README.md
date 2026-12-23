@@ -1,18 +1,19 @@
 # lite-paged-infer
 
-**A high-performance LLM inference engine built from scratch in PyTorch and Triton**, featuring **PagedAttention KV Cache**, **Automatic Prefix Caching**, **EOS-Safe Async Overlapped Continuous Batching**, **Greedy-Native Fused LM-Head + Block-Argmax CUDA Graphs**, **Custom Triton True-Folded AWQ `W4A16` (Split-K=4) / `W8A16` / FWHT Hadamard / RoPE+KV / SwiGLU / Add+RMSNorm Kernels**, **Zero-Duplicate Shared Weight Storage**, **Shared-Workspace FULL + PIECEWISE CUDA Graphs (`[64..1536]`)**, and **Lossless Prompt-Lookup Speculative Decoding**.
+**A high-performance LLM inference engine & OpenAI-compatible serving server built from scratch in PyTorch and Triton**, featuring **PagedAttention KV Cache**, **Automatic Prefix Caching**, **EOS-Safe Async Overlapped Continuous Batching**, **Zero-Dependency Async HTTP/SSE Serving (`/v1/completions`, `/v1/chat/completions`, `/health`)**, **Greedy-Native Fused LM-Head + Block-Argmax CUDA Graphs**, **Custom Triton `FP16`/`W8A16`/`W4-AWQ` Split-K + Fused `Add+RMSNorm` Epilogue, L2-Streaming `evict_first`, FWHT Hadamard, RoPE+KV, and SwiGLU Kernels**, **Zero-Duplicate Shared Weight Storage**, **Shared-Workspace FULL + PIECEWISE CUDA Graphs (`[32..1536]`)**, and **Lossless Prompt-Lookup Speculative Decoding**.
 
 On real **`Qwen/Qwen2.5-0.5B-Instruct`** weights (`NVIDIA GeForce RTX 4070 Laptop GPU, 8 GB`, 24-request skewed workload, single-run isolated subprocesses):
-- **Pure Lossless `FP16` (Apples-to-Apples vs. vLLM 0.19.0 FP16)**: **`1426.91 tok/s`** (`1.039 s` in back-to-back suite; **`1504.37 tok/s` / `0.985 s`** steady-state isolated, `Peak VRAM = 1207.4 MB`) — **9.53x–10.05x** faster than HuggingFace `transformers` (`149.69 tok/s`) and **`+6.7%` to `+12.5%` faster than `vLLM 0.19.0` CUDA Graph** (`1336.94 tok/s`).
-- **Triton `INT8-Had` KV + CUDA Graphs (`FP16` Wt)**: **`1540.68 tok/s`** (`0.962 s`, `TPOT P50 = 4.88 ms`) via in-kernel Walsh-Hadamard quantization + pre-folded $H_D W_O^T$ — **`+15.2%` faster than `vLLM FP16`** while cutting KV VRAM by **`43.7%`**.
-- **Triton `W8A16` + CUDA Graphs (`weight_quant="int8"`)**: **`2523.35 tok/s`** (`0.587 s`, `TPOT P50 = 3.00 ms`, **`604.5 MB` Peak VRAM**) and **`2523.62 tok/s`** paired with `INT8-Had KV` (**`597.2 MB` Peak VRAM**) — **`1.89x`** over `vLLM 0.19.0 FP16 CUDA Graph` while cutting total Peak VRAM by **`~50%`** with **0% WikiText-2 PPL loss** (`21.53` vs FP16 `21.62`, `-0.43%`).
-- **Triton True-Folded AWQ `W4A16` + Split-K=4 + CUDA Graphs (`weight_quant="int4_awq"`)**: **`3018.40 tok/s`** (`7173.29 tok/s` total, **`0.491 s`** wall time, **`TPOT P50 = 2.55 ms`**) — **`2.26x`** over `vLLM 0.19.0` and **`20.16x`** over HF while slashing total Peak VRAM by **`-62.3%`** down to **`455.05 MB`** (strictly zero-leakage calibration; WikiText-2 PPL `23.07` vs `21.62`).
-- **Lossless Prompt-Lookup Speculative (`RAG` Context-Copying)**: **`2818.9 tok/s`** (`FP16`, `4/4` bit-exact), **`3370.6 tok/s`** (`W8A16`, **`0.95 ms` TPOT P50**, **`3.82x`**), and **`3180.3 tok/s`** (`W4-AWQ`, **`0.95 ms` TPOT P50**, **`3.61x`**) at `90.59%` draft acceptance.
+- **Pure Lossless `FP16` (Apples-to-Apples vs. vLLM 0.19.0 FP16)**: **`1570.05 tok/s`** (`0.944 s`, `TPOT P50 = 4.77 ms` in contiguous suite; **`1619.79 tok/s` / `0.915 s` / `TPOT P50 = 4.60 ms`** isolated, `Peak VRAM = 1207.4 MB`) via L2-streaming `evict_first` wide-N decode + fused `Split-K + Add+RMSNorm` — **`+20.7%` to `+24.6%` faster than `vLLM 0.19.0` CUDA Graph** (`1300.37 tok/s`) and **`15.5x`** faster than HuggingFace `transformers`.
+- **Triton `INT8-Had` KV + CUDA Graphs (`FP16` Wt)**: **`1547.14 tok/s`** (`0.958 s`, `TPOT P50 = 4.86 ms`) via in-kernel Walsh-Hadamard quantization + pre-folded $H_D W_O^T$ — **`+19.0%` faster than `vLLM FP16`** while cutting KV VRAM by **`43.7%`**.
+- **Triton `W8A16` + Split-K Fused `Add+RMSNorm` + CUDA Graphs (`weight_quant="int8"`)**: **`2734.43 tok/s`** (`0.542 s`, `TPOT P50 = 2.90 ms`, **`604.5 MB` Peak VRAM**) and **`2639.53 tok/s`** paired with `INT8-Had KV` (**`597.2 MB` Peak VRAM**) — **`2.10x`** over `vLLM 0.19.0 FP16 CUDA Graph` while cutting total Peak VRAM by **`~50%`** with **0% WikiText-2 PPL loss** (`21.53` vs FP16 `21.62`, `-0.43%`).
+- **Triton True-Folded AWQ `W4A16` + Split-K=4 Fused `Add+RMSNorm` + CUDA Graphs (`weight_quant="int4_awq"`)**: **`2931.59 tok/s`** contiguous / **`3017.36–3034.87 tok/s`** (`0.488–0.491 s`, `TPOT P50 = 2.60 ms`, `TTFT P50 = 42.97 ms`) isolated — **`2.25x–2.32x`** over `vLLM 0.19.0` while slashing total Peak VRAM by **`-62.3%`** down to **`455.05 MB`** (strictly zero-leakage calibration; WikiText-2 PPL `23.07` vs `21.62`).
+- **Lossless Prompt-Lookup Speculative (`RAG` Context-Copying, Piecewise-32 Bucket)**: **`3214.45 tok/s`** (`FP16`, `1.01 ms` TPOT, `3.61x`, `4/4` bit-exact), **`4189.99 tok/s`** (`W8A16`, **`0.73 ms` TPOT P50**, **`4.70x`**), and **`3706.93 tok/s`** (`W4-AWQ`, **`0.79 ms` TPOT P50**, **`4.16x`**) at `90.59%` draft acceptance.
 
-[![Tests](https://img.shields.io/badge/tests-25%2F25%20passing-brightgreen)](#verification--real-checkpoint-parity)
+[![Tests](https://img.shields.io/badge/tests-29%2F29%20passing-brightgreen)](#verification--real-checkpoint-parity)
 [![Real HF Parity](https://img.shields.io/badge/Qwen2.5--0.5B%20parity-100%25%20token%20match-blue)](#verification--real-checkpoint-parity)
-[![W8A16 SOTA](https://img.shields.io/badge/W8A16%20Triton-2523%20tok%2Fs%20%7C%20597%20MB%20VRAM-f59e0b)](#1-external-baselines-real-qwen25-05b-instruct-vs-hf--vllm)
-[![W4-AWQ SOTA](https://img.shields.io/badge/W4--AWQ%20Triton-3018%20tok%2Fs%20%7C%20455%20MB%20VRAM-9333ea)](#1-external-baselines-real-qwen25-05b-instruct-vs-hf--vllm)
+[![FP16 vs vLLM](https://img.shields.io/badge/FP16%20Triton-1570--1620%20tok%2Fs%20(%2B21%25%20vs%20vLLM)-10b981)](#1-external-baselines-real-qwen25-05b-instruct-vs-hf--vllm)
+[![W8A16 SOTA](https://img.shields.io/badge/W8A16%20Triton-2734%20tok%2Fs%20%7C%204190%20RAG%20Spec-f59e0b)](#1-external-baselines-real-qwen25-05b-instruct-vs-hf--vllm)
+[![W4-AWQ SOTA](https://img.shields.io/badge/W4--AWQ%20Triton-3035%20tok%2Fs%20%7C%20455%20MB%20VRAM-9333ea)](#1-external-baselines-real-qwen25-05b-instruct-vs-hf--vllm)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 ---
@@ -28,13 +29,14 @@ On real **`Qwen/Qwen2.5-0.5B-Instruct`** weights (`NVIDIA GeForce RTX 4070 Lapto
   - `awq.py` + `quantize_weights_int4_awq()` performs activation-salience $\alpha$-grid search (`calibrate_awq_mlp_scales` over general non-WikiText calibration prompts) and **folds scales directly into `post_attention_layernorm.weight`, `gate/up_proj`, and `down_proj`** with **zero runtime scaling overhead**, packing MLP + tied `embed/lm_head` into coalesced `uint8` 4-bit nibbles with transposed `[G, N]` scales/mins (`-62.3%` Peak VRAM -> **`455 MB`**).
 - **Custom Triton Kernels (`src/lite_paged_infer/kernels/`)**:
   - **Coalesced `W4A16` BK=128 + Deterministic Split-K=4 + Tied Embedding (`triton_w4a16.py`)**: Split-half coalesced `uint8` nibble unpacking with 1D cache-line transposed `[G, N]` scales/mins, `eviction_policy="evict_first"`, deterministic `Split-K=4` on small-$N$ large-$K$ decode (`down_proj`, saturating all 36 SMs for **`1.045 ms`** across 24 layers), fused `triton_w4a16_lm_head_argmax` (**`0.340 ms`** vs `1.064 ms` cuBLAS FP16), and single-kernel CUDA-Graph-safe `triton_w4a16_embedding`.
-  - **Fused `W8A16` GEMM & Unified `FP16`/`W8A16` LM-Head + Block-Argmax (`triton_w8a16.py`)**: In-register `int8 -> fp16/bf16` `tl.dot` with L2 streaming `evict_first`, plus 2-stage `triton_lm_head_argmax` that computes greedy next-token IDs directly in registers without materializing `[B, 151936]` HBM logits (`-26 MB` VRAM, `-5.5%` to `-7.1%` LM-head latency).
+  - **Fused `FP16` / `W8A16` / `W4A16` Split-K + In-Place `Add+RMSNorm` Epilogue & L2-Streaming `FP16` (`triton_w8a16.py`, `triton_w4a16.py`)**: Fuses Stage-2 Split-K reduction directly into in-place residual addition and RMSNorm (`o_proj` `SK=2` + `down_proj` `SK=4`), eliminating up to **48 kernel launches and 48 `[B, H]` HBM round-trips per decode step**, alongside L2-streaming `evict_first` `FP16` decode GEMM (`1.39x` over cuBLAS on `B=6` `Gate+Up`) and 2-stage `triton_lm_head_argmax` (`-26 MB` VRAM).
   - **Fused QKV RoPE + Hadamard + Paged KV Write (`triton_fused_qkv_rope_and_kv_write`)**: Rotates Q/K and scatters K/V into physical KV blocks in 1 kernel/layer, including `_fused_qkv_rope_had_kv_write_kernel` for quadrant-`tl.dot` Hadamard + group-16 INT8 quantization on FP16/BF16 runs, plus `triton_patch_next_input_ids` for GPU-resident async token handoff.
   - **In-Place Add+RMSNorm (`triton_fused_add_rms_norm_inplace`)**, **Fused SwiGLU (`triton_silu_and_mul`)**, and **`tl.dot` Paged Prefill & GQA Decode + Power-of-2 Split-K FlashDecode (`triton_paged_attention.py`)**.
-- **EOS-Safe Async Overlapped Decoding, Greedy-Native & Shared Piecewise Graphs (`src/lite_paged_infer/engine/`)**:
-  - **EOS-Safe Async Overlapped Decode Pipeline**: Double-buffered pinned host staging (`[2, 5, bucket]`), non-blocking `output_argmax` D2H copies, and `triton_patch_next_input_ids` launch step $t+1$ before step $t$ finishes—now supporting `ignore_eos=False` via deferred block release (`defer_free_ids`) when any request hits early EOS mid-pipeline, with 100% deterministic token parity and zero leaked blocks.
-  - **Greedy-Native Full Decode + Shared-Workspace Piecewise CUDA Graphs**: Full Decode graphs (`[2..64]`) capture `forward_paged_argmax` with zero `[B, V]` logits allocation (`_sampling_decode_graphs` captured lazily only when `temperature > 0`), paired with ONE shared `_PiecewiseWorkspace` across buckets `[64..1536]`.
-  - **Lossless Prompt-Lookup Speculative (`speculative_draft_tokens > 0`)**: Suffix n-gram matching + parallel Piecewise causal verification + `BlockManager.rollback_tokens()` preserving bit-identical outputs.
+- **EOS-Safe Async Overlapped Decoding, Shared Piecewise Graphs (`[32..1536]`) & OpenAI HTTP/SSE Server (`src/lite_paged_infer/engine/`, `src/lite_paged_infer/server/`)**:
+  - **EOS-Safe Async Overlapped Decode Pipeline & Context-Managed Graph Pools**: Double-buffered pinned host staging (`[2, 5, bucket]`), non-blocking `output_argmax` D2H copies, `triton_patch_next_input_ids`, deferred block release (`defer_free_ids`) on early EOS (`ignore_eos=False`), and explicit `engine.close()` / `with PagedLLMEngine(...)` CUDA graph pool reclamation.
+  - **Greedy-Native Full Decode + Shared-Workspace Piecewise CUDA Graphs**: Full Decode graphs (`[2..64]`) capture `forward_paged_argmax` with zero `[B, V]` logits allocation (`_sampling_decode_graphs` captured lazily only when `temperature > 0`), paired with ONE shared `_PiecewiseWorkspace` across buckets **`[32..1536]`** (cutting speculative verification padding in half).
+  - **Zero-Dependency OpenAI-Compatible Async HTTP/SSE Server (`lite-paged-serve`)**: Pure-stdlib `asyncio` HTTP/1.1 + SSE server driving online iteration-level continuous batching (`GET /health`, `GET /v1/models`, `POST /v1/completions`, `POST /v1/chat/completions`), supporting real-time SSE token streaming (`stream=true`), multi-character stop-string prefix holdback buffering, and client-disconnect KV block reclamation.
+  - **Lossless Prompt-Lookup Speculative (`speculative_draft_tokens > 0`)**: Suffix n-gram matching + parallel Piecewise-32 causal verification + `BlockManager.rollback_tokens()` preserving bit-identical outputs.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/ROADMAP.md](docs/ROADMAP.md) for engineering details and optimization history.
 
@@ -42,14 +44,15 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [docs/ROADMAP.md](docs/ROAD
 
 ## Verification & Real Checkpoint Parity
 
-All **25 unit, kernel-parity, `W8A16`, True-Folded AWQ `W4A16` (Split-K=4, LM-Head Argmax, Tied Embedding), EOS-safe async-pipeline, speculative-rollback, Piecewise-Graph mixed-batch, Hadamard `INT8-Had`, and E2E tests** pass cleanly with **0 skips** in WSL2 Ubuntu-22.04 (`torch 2.10.0+cu128`, `triton 3.6.0`, `transformers 4.57.6`) and pass all non-Triton tests on Windows + GitHub Actions CI.
+All **29 unit, kernel-parity, `FP16`/`W8A16`/`W4-AWQ` Split-K+`Add+RMSNorm`, L2-streaming `evict_first`, EOS-safe async-pipeline, speculative-rollback, Piecewise-Graph mixed-batch, Hadamard `INT8-Had`, OpenAI HTTP/SSE server (concurrent streaming + stop-prefix holdback), and E2E tests** pass cleanly with **0 skips** in WSL2 Ubuntu-22.04 (`torch 2.10.0+cu128`, `triton 3.6.0`, `transformers 4.57.6`) and pass all 15 non-CUDA tests cleanly on CPU-only GitHub Actions CI.
 
 | Verification Check | Scope & Target | Measured Result |
 | --- | --- | --- |
 | **Synthetic HF Logit Parity** | Full logits vs HF `Qwen2ForCausalLM` & `LlamaForCausalLM` | **`0.000e+00` (`cu128`) max logit diff** |
 | **Real `Qwen2.5-0.5B-Instruct` Greedy Parity (`fp16`)** | EN (45 -> 44 tokens) & ZH (51 -> 35 tokens) vs HF `transformers` (`repetition_penalty=1.0`) across `Static`, `Paged PyTorch`, `Paged Triton + CUDAGraph` | **EN Step-0 diff `0.000e+00` / ZH `3.516e-02`; 100% exact token match across all 4 engines** ([`hf_real_parity.json`](benchmarks/results/hf_real_parity.json)) |
 | **EOS-Safe Async Decode & Speculative Rollback** | Multi-wave skewed serving (`max_num_seqs=2`), both `ignore_eos=True` and early mid-decode EOS (`ignore_eos=False`), repetitive suffixes (`draft=4`) | **100% exact token match** (`async == sync == spec`); **`0` leaked blocks** |
-| **Fused LM-Head Argmax, `W8A16` & `W4-AWQ` Parity** | FP16/W8/W4 LM-Head Block-Argmax exact equality, W4 `BK=128` + `Split-K=4` (`N=896, K=2048`), W4 tied embedding, E2E AWQ CUDA Graph vs PyTorch | **Exact argmax match; kernel `atol < 5e-3` (`emb < 1e-3`); 100% E2E AWQ token match; `output_logits is None`** |
+| **Fused Split-K+`Add+RMSNorm`, `evict_first`, `W8A16` & `W4-AWQ`** | `FP16`/`W8`/`W4` Split-K+`Add+RMSNorm` (`K=896, 2048`), `FP16` `evict_first`, LM-Head Block-Argmax, W4 tied embedding, E2E AWQ CUDA Graph + `engine.close()` | **Exact argmax match; all fused kernels `atol < 5e-3` (`emb < 1e-3`); 100% E2E AWQ match; `output_logits is None`** |
+| **OpenAI HTTP/SSE Continuous-Batching Server** | Real localhost TCP tests (`/health`, `/v1/models`, 4-way concurrent `/v1/completions`, SSE streaming parity, `/v1/chat/completions` + multi-char `stop` holdback) + live `Qwen2.5-0.5B` W8A16 SSE | **Exact streamed == non-streamed text parity; zero stop-prefix leakage; `0` leaked KV blocks; APC cache hits verified** |
 
 ---
 
@@ -65,33 +68,33 @@ Measured in **isolated subprocesses** in a single contiguous `--backend all` run
 
 | Engine / Backend | Precision & Mode | Output Throughput (tok/s) | Total Throughput (tok/s) | E2E Wall Time (s) | TPOT P50 | TTFT P50 | Peak VRAM | vs. vLLM Graph |
 | --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `HF Transformers (batched)` | FP16, left-padded static waves | `149.69` | `355.73` | `9.90 s` | — | — | `1113.0 MB` | `0.11x` |
-| `StaticBatch (ours)` | FP16, shared fused static KV | `155.14` | `368.70` | `9.55 s` | `28.53 ms` | `123.05 ms` | `1209.5 MB` | `0.12x` |
-| `Paged PyTorch (ours, FP16)` | FP16, eager continuous batching | `300.80` | `714.86` | `4.93 s` | `25.10 ms` | `76.90 ms` | `1142.4 MB` | `0.22x` |
-| `Paged Triton Eager (ours, FP16)` | FP16, Fused Triton ops & attn | `582.63` | `1384.62` | `2.54 s` | `13.94 ms` | `39.23 ms` | `1129.9 MB` | `0.99x` vs vLLM Eager |
-| `vLLM (Eager, 0.19.0)` | FP16, `enforce_eager=True` | `587.91` | `1397.17` | `2.52 s` | — | — | — | `0.44x` |
-| `vLLM (CUDA Graph, 0.19.0)` | FP16, `enforce_eager=False` | `1336.94` | `3177.26` | `1.11 s` | — | — | — | `1.00x` |
-| **`Paged Triton + Async CUDAGraph (ours, FP16)`** | **FP16, Async + Fused Argmax + Shared PW** | **`1426.91`** *(1504.4 isolated)* | **`3391.08`** | **`1.04 s`** *(0.985 s)* | **`5.34 ms`** | `34.07 ms` | **`1207.4 MB`** | **`1.07x (+6.7% / +12.5% iso)`** |
-| **`Paged Triton + INT8-Had KV + CUDAGraph`** | **FP16 Wt + Triton `int8_had` KV + Folded $W_O$** | **`1540.68`** | **`3661.46`** | **`0.96 s`** | **`4.88 ms`** | `32.95 ms` | `1237.0 MB` | **`1.15x (+15.2%, -43.7% KV)`** |
-| **`Paged Triton W8A16 + CUDAGraph (ours)`** | **`int8` Wt + Tied Embed/LM + Fused Argmax** | **`2523.35`** | **`5996.79`** | **`0.59 s`** | **`3.00 ms`** | `32.22 ms` | **`604.5 MB`** | **`1.89x (-49.9% VRAM)`** |
-| **`Paged Triton W8A16+INT8-Had + CUDAGraph`** | **`int8` Wt + Triton `int8_had` KV + Graphs** | **`2523.62`** | **`5997.42`** | **`0.59 s`** | **`3.07 ms`** | `32.32 ms` | **`597.2 MB`** | **`1.89x (-50.5% VRAM)`** |
-| **`Paged Triton W4-AWQ + CUDAGraph (ours)`** | **AWQ `int4` g32 MLP+LM (Split-K=4) + `W8` Attn** | **`3018.40`** | **`7173.29`** | **`0.49 s`** | **`2.55 ms`** | `43.10 ms` | **`455.1 MB`** | **`2.26x (-62.3% VRAM)`** |
+| `HF Transformers (batched)` | FP16, left-padded static waves | `101.15` | `240.39` | `14.65 s` | — | — | `1113.0 MB` | `0.08x` |
+| `StaticBatch (ours)` | FP16, shared fused static KV | `128.68` | `305.82` | `11.52 s` | `32.19 ms` | `116.56 ms` | `1209.5 MB` | `0.10x` |
+| `Paged PyTorch (ours, FP16)` | FP16, eager continuous batching | `245.80` | `584.14` | `6.03 s` | `28.07 ms` | `213.27 ms` | `1142.4 MB` | `0.19x` |
+| `Paged Triton Eager (ours, FP16)` | FP16, Fused Triton ops & attn | `373.95` | `888.70` | `3.96 s` | `15.54 ms` | `39.67 ms` | `1127.6 MB` | `0.95x` vs vLLM Eager |
+| `vLLM (Eager, 0.19.0)` | FP16, `enforce_eager=True` | `393.34` | `934.77` | `3.77 s` | — | — | — | `0.30x` |
+| `vLLM (CUDA Graph, 0.19.0)` | FP16, `enforce_eager=False` | `1300.37` | `3090.36` | `1.14 s` | — | — | — | `1.00x` |
+| **`Paged Triton + Async CUDAGraph (ours, FP16)`** | **FP16, Async + `evict_first` + Split-K+AddNorm** | **`1570.05`** *(1619.8 isolated)* | **`3731.24`** | **`0.94 s`** *(0.915 s)* | **`4.77 ms`** *(4.60 ms)* | `31.77 ms` | **`1207.4 MB`** | **`1.21x (+20.7% / +24.6% iso)`** |
+| **`Paged Triton + INT8-Had KV + CUDAGraph`** | **FP16 Wt + Triton `int8_had` KV + Folded $W_O$** | **`1547.14`** | **`3676.81`** | **`0.96 s`** | **`4.86 ms`** | `32.65 ms` | `1237.0 MB` | **`1.19x (+19.0%, -43.7% KV)`** |
+| **`Paged Triton W8A16 + CUDAGraph (ours)`** | **`int8` Wt + Split-K+AddNorm + Fused Argmax** | **`2734.43`** | **`6498.41`** | **`0.54 s`** | **`2.90 ms`** | **`30.59 ms`** | **`604.5 MB`** | **`2.10x (-49.9% VRAM)`** |
+| **`Paged Triton W8A16+INT8-Had + CUDAGraph`** | **`int8` Wt + Triton `int8_had` KV + Graphs** | **`2639.53`** | **`6272.89`** | **`0.56 s`** | **`2.89 ms`** | `31.65 ms` | **`597.2 MB`** | **`2.03x (-50.5% VRAM)`** |
+| **`Paged Triton W4-AWQ + CUDAGraph (ours)`** | **AWQ `int4` g32 MLP+LM + Split-K+AddNorm** | **`2931.59`** *(3017.4–3034.9 iso)* | **`6966.97`** *(7212.4 iso)* | **`0.51 s`** *(0.488 s)* | **`2.81 ms`** *(2.60 ms)* | `42.97 ms` *(iso)* | **`455.1 MB`** | **`2.25x–2.33x (-62.3% VRAM)`** |
 
-> **Why Greedy-Native Fused Argmax + `W8A16` + True-Folded AWQ `W4A16` Shatters the Memory Wall**: On the 128-bit GDDR6 RTX 4070 Laptop GPU (`~225 GB/s` sustained DRAM bandwidth), decode is purely memory-bandwidth bound.
-> 1. **Pure Lossless `FP16`**: **EOS-Safe Async Overlap + Greedy-Native Fused LM-Head + Block-Argmax** removes `[B, 151936]` HBM logit writeback (`-26.6 MB` VRAM, `-5.5%` LM-head latency) and CPU sync bubbles, achieving **`1426.9–1504.4 tok/s`** (`0.985–1.039 s`) and **`1540.7 tok/s` (`0.962 s`)** with `INT8-Had KV`.
-> 2. **`W8A16` (`-0.43%` PPL)**: 1-stage `BLOCK_N=32, BLOCK_K=128` + `evict_first` + Fused W8 LM-Head Argmax halves weight DRAM traffic (`988 -> ~494 MB`), reaching **`2523.4–2523.6 tok/s` (`0.587 s`)** at **`597.2–604.5 MB` Peak VRAM**.
-> 3. **True-Folded AWQ `W4A16` (`g32`)**: Transposed `[G, N]` 1D cache-line scales/mins + `BK=128` split-half nibbles + deterministic **`Split-K=4`** on `down_proj` (`1.045 ms` across 24 layers vs `1.36 ms` W8A16) + Fused W4 LM-Head Argmax (`0.340 ms` vs `1.064 ms` cuBLAS FP16) shrinks model weights to `~306 MB`, breaking **`3018.40 tok/s` (`0.491 s`)** at just **`455.05 MB` Peak VRAM** (**`2.26x`** over `vLLM 0.19` and **`20.16x`** over HF).
+> **Why L2-Streaming `evict_first` + Fused Split-K `Add+RMSNorm` + `W8A16` / `W4-AWQ` Shatters the Memory Wall**: On the 128-bit GDDR6 RTX 4070 Laptop GPU (`~225 GB/s` sustained DRAM bandwidth), small-batch skewed decode (`75%` of steps at `B <= 6`) is strictly memory-bandwidth and CTA-occupancy bound.
+> 1. **Pure Lossless `FP16`**: Custom L2-streaming `triton_fp16_linear_evict` (`1.39x` over cuBLAS on `B=6` `Gate+Up`) + fused `Split-K + Add+RMSNorm` on `down_proj` (`SK=4`, `1.32x`) and `o_proj` (`SK=2`, `1.13x`) + Greedy-Native Fused LM-Head Argmax breaks sub-second E2E latency at **`1570.1–1619.8 tok/s` (`0.915–0.944 s`, `4.60–4.77 ms` TPOT)** — **`+20.7%` to `+24.6%` faster than `vLLM 0.19.0 FP16 CUDA Graph`** with 100% exact HF token match.
+> 2. **`W8A16` (`-0.43%` PPL)**: Adding deterministic Split-K + Fused `Add+RMSNorm` to both `o_proj` (`SK=2`, `1.59x` at `B=6`) and `down_proj` (`SK=4`, `1.24x`) eliminates 48 kernel launches and 48 `[B, H]` HBM round-trips per step, lifting zero-PPL-loss `W8A16` from `2523` to **`2734.4 tok/s` (`0.542 s`, `2.10x` vs `vLLM 0.19.0`)** at **`604.5 MB` Peak VRAM**.
+> 3. **True-Folded AWQ `W4A16` (`g32`)**: Fusing `Split-K=4` `down_proj` + `W8 SK=2` `o_proj` directly into in-place `Add+RMSNorm` + Fused W4 LM-Head Argmax delivers **`2931.6–3034.9 tok/s` (`0.488–0.505 s`, `2.25x–2.33x` vs `vLLM 0.19.0`)** at just **`455.05 MB` Peak VRAM (`-62.3%`)**.
 
 ### 2. Lossless Prompt-Lookup Speculative Decoding (`RAG` / Context-Copying)
 
-Measured on `Qwen2.5-0.5B-Instruct` (`4` concurrent context-copying requests, `96` output tokens, `draft_len=5`, [`speculative_benchmark.json`](benchmarks/results/speculative_benchmark.json)):
+Measured on `Qwen2.5-0.5B-Instruct` (`4` concurrent context-copying requests, `96` output tokens, `draft_len=5`, Piecewise-32 verification bucket, [`speculative_benchmark.json`](benchmarks/results/speculative_benchmark.json)):
 
 | Configuration | E2E Time (s) | Output Throughput (tok/s) | TPOT P50 | Acceptance Rate | Speedup & Output Parity |
 | --- | ---: | ---: | ---: | ---: | --- |
-| `FP16 Async + CUDAGraph` (`draft=0`) | `0.4355 s` | `881.73` | `4.33 ms` | — | `1.00x` Baseline |
-| **`FP16 + PromptLookup` (`draft=5`)** | **`0.1362 s`** | **`2818.89`** | **`1.19 ms`** | **`90.59%` (`308/340`)** | **`3.20x` (`4/4` bit-exact)** |
-| **`W8A16 + PromptLookup` (`draft=5`)** | **`0.1139 s`** | **`3370.55`** | **`0.95 ms`** | **`90.59%` (`308/340`)** | **`3.82x` (sub-1ms TPOT)** |
-| **`W4-AWQ + PromptLookup` (`draft=5`)** | **`0.1207 s`** | **`3180.26`** | **`0.95 ms`** | **`90.59%` (`308/340`)** | **`3.61x` (sub-1ms TPOT)** |
+| `FP16 Async + CUDAGraph` (`draft=0`) | `0.4309 s` | `891.23` | `4.29 ms` | — | `1.00x` Baseline |
+| **`FP16 + PromptLookup` (`draft=5`)** | **`0.1195 s`** | **`3214.45`** | **`1.01 ms`** | **`90.59%` (`308/340`)** | **`3.61x` (`4/4` bit-exact)** |
+| **`W8A16 + PromptLookup` (`draft=5`)** | **`0.0916 s`** | **`4189.99`** | **`0.73 ms`** | **`90.59%` (`308/340`)** | **`4.70x` (`0.73 ms` TPOT)** |
+| **`W4-AWQ + PromptLookup` (`draft=5`)** | **`0.1036 s`** | **`3706.93`** | **`0.79 ms`** | **`90.59%` (`308/340`)** | **`4.16x` (`0.79 ms` TPOT)** |
 
 ### 3. Triton Tensor-Core Kernels & CUDA Graph Ablation
 
@@ -158,9 +161,9 @@ Additional ablations for continuous batching (`throughput_latency_comparison.png
 
 ## Known Limitations & Scope
 
-- **Engine & Benchmark Library**: Focuses on core scheduling, KV/weight memory management, Triton kernels, and CUDA Graph execution (`SamplingParams` supports greedy, `temperature`, and `top_p`), without an OpenAI-compatible HTTP/SSE server.
-- **Workload Fit for Prompt-Lookup Speculative**: `speculative_draft_tokens > 0` provides `3.2x–3.8x` lossless speedups on context-copying / RAG / structured prompts (`90%+` draft acceptance), whereas at high concurrent decode (`conc=16`) with low match rates routing batches through Piecewise verification rather than async Full Decode Graphs reduces throughput.
-- **Small-Model `W4-AWQ` Sensitivity**: On the compact `0.5B` model, quantizing both MLP and tied 152K-vocab `embed/lm_head` to 4-bit (`g32`) achieves `3018.4 tok/s` at `455 MB` VRAM with `+6.72%` WikiText-2 PPL (down from `+25.95%` uncalibrated symmetric W4); setting `awq_quantize_lm_head=False` keeps tied vocab in `W8A16` for tighter PPL (`~+2.7%` raw) at a modest VRAM/latency trade-off, while `weight_quant="int8"` (`W8A16`) delivers `2523 tok/s` with `-0.43%` PPL.
+- **Single-GPU Scope**: Focuses on single-GPU scheduling, KV/weight memory management, Triton kernels, CUDA Graph execution, and single-process OpenAI-compatible HTTP/SSE serving (`SamplingParams` supports greedy, `temperature`, `top_p`, and multi-character `stop` sequences), without multi-GPU tensor parallelism or multi-worker HTTP load balancing.
+- **Workload Fit for Prompt-Lookup Speculative**: `speculative_draft_tokens > 0` provides `3.6x–4.7x` lossless speedups on context-copying / RAG / structured prompts (`90%+` draft acceptance), whereas at high concurrent decode (`conc=16`) with low match rates routing batches through Piecewise verification rather than async Full Decode Graphs reduces throughput.
+- **Small-Model `W4-AWQ` Sensitivity**: On the compact `0.5B` model, quantizing both MLP and tied 152K-vocab `embed/lm_head` to 4-bit (`g32`) achieves `2932–3035 tok/s` at `455 MB` VRAM with `+6.72%` WikiText-2 PPL (down from `+25.95%` uncalibrated symmetric W4); setting `awq_quantize_lm_head=False` keeps tied vocab in `W8A16` for tighter PPL (`~+2.7%` raw) at a modest VRAM/latency trade-off, while `weight_quant="int8"` (`W8A16`) delivers `2734 tok/s` with `-0.43%` PPL.
 
 ---
 
@@ -170,16 +173,23 @@ Additional ablations for continuous batching (`throughput_latency_comparison.png
 # 1. Install in editable mode
 pip install -e ".[hf]"
 
-# 2. Run all 25 unit, parity, W8A16, W4-AWQ, EOS-safe async, speculative & CUDA Graph tests
+# 2. Run all 29 unit, parity, Split-K+AddNorm, W8A16, W4-AWQ, OpenAI HTTP/SSE & CUDA Graph tests
 PYTHONPATH=src python -m unittest discover -s tests -v
 
-# 3. Verify real checkpoint parity (HF vs Static vs Paged vs Triton+CUDAGraph)
+# 3. Launch the zero-dependency OpenAI-compatible continuous-batching HTTP/SSE server
+PYTHONPATH=src python -m lite_paged_infer.server \
+  --model-dir /path/to/Qwen2.5-0.5B-Instruct --weight-quant int8 --port 8000
+# Query with standard OpenAI clients or curl (supports stream=true SSE & /health metrics):
+# curl http://127.0.0.1:8000/v1/chat/completions -H "Content-Type: application/json" \
+#   -d '{"messages":[{"role":"user","content":"Explain PagedAttention briefly."}],"max_tokens":64,"stream":true}'
+
+# 4. Verify real checkpoint parity (HF vs Static vs Paged vs Triton+CUDAGraph)
 PYTHONPATH=src:. python benchmarks/bench_parity_hf.py --model-dir /path/to/Qwen2.5-0.5B-Instruct --dtype float16
 
-# 4. Run full 11-way external comparison (HF, vLLM 0.19, FP16 Async, INT8-Had, W8A16, W4-AWQ)
+# 5. Run full 11-way external comparison (HF, vLLM 0.19, FP16 Async, INT8-Had, W8A16, W4-AWQ)
 PYTHONPATH=src:. python benchmarks/bench_external_baselines.py --model-dir /path/to/Qwen2.5-0.5B-Instruct
 
-# 5. Run kernel, real-model PPL, Split-K, and RAG speculative benchmarks
+# 6. Run kernel, real-model PPL, Split-K, and RAG speculative benchmarks
 PYTHONPATH=src:. python benchmarks/bench_triton_kernels.py
 PYTHONPATH=src:. python benchmarks/bench_int8_and_flash_decode.py
 PYTHONPATH=src:. python benchmarks/bench_real_model_int8.py --model-dir /path/to/Qwen2.5-0.5B-Instruct
@@ -192,10 +202,11 @@ PYTHONPATH=src:. python benchmarks/bench_speculative.py --model-dir /path/to/Qwe
 lite-paged-infer/
 ├── src/lite_paged_infer/
 │   ├── model/         # Shared-storage fused QKV/SwiGLU, W8A16 & True-Folded AWQ W4A16, Hadamard folding, HF loader
-│   ├── kernels/       # Triton W4A16 Split-K=4, W8A16, Fused LM-Head Argmax, QKV RoPE+Had, SwiGLU, Add+Norm, Paged Attn
+│   ├── kernels/       # Triton FP16/W8/W4 Split-K+AddNorm, evict_first, LM-Head Argmax, QKV RoPE+Had, SwiGLU, Paged Attn
 │   ├── kv_cache/      # BlockAllocator (LRU + Blake2b APC), BlockManager (async slots + rollback), KV Pools
-│   └── engine/        # ContinuousBatchScheduler, EOS-Safe Async / Greedy-Native / Piecewise / Speculative PagedLLMEngine
-├── tests/             # 25 parity, block manager, Triton, W8A16, W4-AWQ, INT8-Had, EOS-safe async & speculative tests
+│   ├── engine/        # ContinuousBatchScheduler, EOS-Safe Async / Greedy-Native / Piecewise-32 / Speculative PagedLLMEngine
+│   └── server/        # Zero-dependency asyncio OpenAI-compatible HTTP/1.1 + SSE continuous-batching server
+├── tests/             # 29 parity, block manager, Triton, Split-K+AddNorm, W8/W4, OpenAI SSE server & speculative tests
 ├── benchmarks/        # HF/vLLM 11-way baselines, real WikiText-2 PPL, Split-K, speculative RAG & PNGs
 └── docs/              # Architecture SVG & overview, roadmap, and Open-Source PR sprint guide
 ```

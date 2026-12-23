@@ -3,7 +3,10 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from lite_paged_infer.kernels.triton_rmsnorm import TRITON_AVAILABLE
+from lite_paged_infer.kernels.triton_rmsnorm import (
+    TRITON_AVAILABLE,
+    triton_fused_add_rms_norm_inplace,
+)
 
 if TRITON_AVAILABLE:
     import triton
@@ -227,6 +230,265 @@ if TRITON_AVAILABLE:
             best_i = tl.where(is_better, cur_i, best_i)
         tl.store(out_tok_ptr + m_idx, best_i)
 
+    @triton.jit
+    def _splitk_s2_add_rmsnorm_kernel(
+        mid_ptr,
+        scale_ptr,
+        res_ptr,
+        norm_w_ptr,
+        out_norm_ptr,
+        N,
+        eps,
+        stride_mm,
+        stride_ms,
+        stride_mn,
+        stride_rm,
+        stride_rn,
+        stride_om,
+        stride_on,
+        USE_SCALE: tl.constexpr,
+        SPLIT_K: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ) -> None:
+        """Fused Split-K Stage-2 reduction + optional scale + in-place residual add + RMSNorm."""
+        m_idx = tl.program_id(0)
+        offs_n = tl.arange(0, BLOCK_N)
+        mask = offs_n < N
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for s in tl.static_range(SPLIT_K):
+            acc += tl.load(
+                mid_ptr + m_idx * stride_mm + s * stride_ms + offs_n * stride_mn,
+                mask=mask,
+                other=0.0,
+            )
+        if USE_SCALE:
+            sc = tl.load(scale_ptr + offs_n, mask=mask, other=1.0).to(tl.float32)
+            acc = acc * sc
+        res = tl.load(
+            res_ptr + m_idx * stride_rm + offs_n * stride_rn, mask=mask, other=0.0
+        ).to(tl.float32)
+        new_res = res + acc
+        tl.store(
+            res_ptr + m_idx * stride_rm + offs_n * stride_rn,
+            new_res.to(res_ptr.dtype.element_ty),
+            mask=mask,
+        )
+        var = tl.sum(new_res * new_res, axis=0) / N
+        rstd = tl.rsqrt(var + eps)
+        wn = tl.load(norm_w_ptr + offs_n, mask=mask, other=1.0).to(tl.float32)
+        normed = (new_res * rstd) * wn
+        tl.store(
+            out_norm_ptr + m_idx * stride_om + offs_n * stride_on,
+            normed.to(out_norm_ptr.dtype.element_ty),
+            mask=mask,
+        )
+
+    @triton.jit
+    def _w8a16_splitk_s1_kernel(
+        a_ptr,
+        b_q_ptr,
+        mid_ptr,
+        M,
+        N,
+        K,
+        stride_am,
+        stride_ak,
+        stride_bn,
+        stride_bk,
+        stride_mm,
+        stride_ms,
+        stride_mn,
+        SPLIT_K: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ) -> None:
+        """Deterministic Split-K Stage 1 for small-N W8A16 decode projections."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        pid_s = tl.program_id(2)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        m_mask = offs_m < M
+        n_mask = offs_n < N
+        total_k_blks = tl.cdiv(K, BLOCK_K)
+        blks_per_split = tl.cdiv(total_k_blks, SPLIT_K)
+        kb0 = pid_s * blks_per_split
+        kb1 = tl.minimum(kb0 + blks_per_split, total_k_blks)
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for kb in range(kb0, kb1):
+            offs_k = kb * BLOCK_K + tl.arange(0, BLOCK_K)
+            k_mask = offs_k < K
+            a = tl.load(
+                a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak,
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            b_q = tl.load(
+                b_q_ptr + offs_n[:, None] * stride_bn + offs_k[None, :] * stride_bk,
+                mask=n_mask[:, None] & k_mask[None, :],
+                other=0,
+                eviction_policy="evict_first",
+            )
+            acc += tl.dot(a, tl.trans(b_q.to(a.dtype)))
+
+        tl.store(
+            mid_ptr + offs_m[:, None] * stride_mm + pid_s * stride_ms + offs_n[None, :] * stride_mn,
+            acc,
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
+
+    @triton.jit
+    def _w8a16_splitk_s2_kernel(
+        mid_ptr,
+        b_s_ptr,
+        bias_ptr,
+        out_ptr,
+        M,
+        N,
+        stride_mm,
+        stride_ms,
+        stride_mn,
+        stride_om,
+        stride_on,
+        HAS_BIAS: tl.constexpr,
+        SPLIT_K: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ) -> None:
+        """Deterministic Split-K Stage 2 reduction + per-channel scale + optional bias."""
+        m_idx = tl.program_id(0)
+        n_blk = tl.program_id(1)
+        offs_n = n_blk * BLOCK_N + tl.arange(0, BLOCK_N)
+        mask = offs_n < N
+        acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
+        for s in tl.static_range(SPLIT_K):
+            acc += tl.load(
+                mid_ptr + m_idx * stride_mm + s * stride_ms + offs_n * stride_mn,
+                mask=mask,
+                other=0.0,
+            )
+        sc = tl.load(b_s_ptr + offs_n, mask=mask, other=1.0).to(tl.float32)
+        acc = acc * sc
+        if HAS_BIAS:
+            acc += tl.load(bias_ptr + offs_n, mask=mask, other=0.0).to(tl.float32)
+        tl.store(
+            out_ptr + m_idx * stride_om + offs_n * stride_on,
+            acc.to(out_ptr.dtype.element_ty),
+            mask=mask,
+        )
+
+    @triton.jit
+    def _fp16_evict_linear_kernel(
+        a_ptr,
+        b_ptr,
+        bias_ptr,
+        c_ptr,
+        M,
+        N,
+        K,
+        stride_am,
+        stride_ak,
+        stride_bn,
+        stride_bk,
+        stride_cm,
+        stride_cn,
+        HAS_BIAS: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ) -> None:
+        """L2-streaming FP16/BF16 decode GEMM with evict_first weights for small-M wide-N."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        m_mask = offs_m < M
+        n_mask = offs_n < N
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+        for k0 in range(0, K, BLOCK_K):
+            offs_k = k0 + tl.arange(0, BLOCK_K)
+            k_mask = offs_k < K
+            a = tl.load(
+                a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak,
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            b = tl.load(
+                b_ptr + offs_n[:, None] * stride_bn + offs_k[None, :] * stride_bk,
+                mask=n_mask[:, None] & k_mask[None, :],
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            acc += tl.dot(a, tl.trans(b))
+
+        if HAS_BIAS:
+            bias = tl.load(bias_ptr + offs_n, mask=n_mask, other=0.0).to(tl.float32)
+            acc = acc + bias[None, :]
+
+        tl.store(
+            c_ptr + offs_m[:, None] * stride_cm + offs_n[None, :] * stride_cn,
+            acc.to(c_ptr.dtype.element_ty),
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
+
+    @triton.jit
+    def _fp16_splitk_s1_kernel(
+        a_ptr,
+        b_ptr,
+        mid_ptr,
+        M,
+        N,
+        K,
+        stride_am,
+        stride_ak,
+        stride_bn,
+        stride_bk,
+        stride_mm,
+        stride_ms,
+        stride_mn,
+        SPLIT_K: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ) -> None:
+        """Deterministic Split-K Stage 1 for small-N FP16/BF16 decode projections."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        pid_s = tl.program_id(2)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        m_mask = offs_m < M
+        n_mask = offs_n < N
+        total_k_blks = tl.cdiv(K, BLOCK_K)
+        blks_per_split = tl.cdiv(total_k_blks, SPLIT_K)
+        kb0 = pid_s * blks_per_split
+        kb1 = tl.minimum(kb0 + blks_per_split, total_k_blks)
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for kb in range(kb0, kb1):
+            offs_k = kb * BLOCK_K + tl.arange(0, BLOCK_K)
+            k_mask = offs_k < K
+            a = tl.load(
+                a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak,
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            b = tl.load(
+                b_ptr + offs_n[:, None] * stride_bn + offs_k[None, :] * stride_bk,
+                mask=n_mask[:, None] & k_mask[None, :],
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            acc += tl.dot(a, tl.trans(b))
+
+        tl.store(
+            mid_ptr + offs_m[:, None] * stride_mm + pid_s * stride_ms + offs_n[None, :] * stride_mn,
+            acc,
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
+
 
 def quantize_weight_int8_per_channel(
     weight: torch.Tensor,
@@ -275,6 +537,54 @@ def triton_w8a16_linear(
     )
     if m_rows == 0:
         return c_out.view(*out_shape)
+
+    # Deterministic Split-K=4 saturates all SMs on small-N, large-K decode projections (e.g. down_proj).
+    if m_rows <= 16 and n_out <= 1280 and k_in >= 2048:
+        split_k = 4
+        block_m = 16
+        block_n = 32
+        block_k = 128
+        mid = torch.empty((m_rows, split_k, n_out), device=x.device, dtype=torch.float32)
+        _w8a16_splitk_s1_kernel[(1, triton.cdiv(n_out, block_n), split_k)](
+            x_2d,
+            w_q,
+            mid,
+            m_rows,
+            n_out,
+            k_in,
+            x_2d.stride(0),
+            x_2d.stride(1),
+            w_q.stride(0),
+            w_q.stride(1),
+            mid.stride(0),
+            mid.stride(1),
+            mid.stride(2),
+            SPLIT_K=split_k,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            BLOCK_K=block_k,
+            num_warps=4,
+            num_stages=3,
+        )
+        bias_ptr = bias if bias is not None else c_out
+        _w8a16_splitk_s2_kernel[(m_rows, triton.cdiv(n_out, 128))](
+            mid,
+            scales,
+            bias_ptr,
+            c_out,
+            m_rows,
+            n_out,
+            mid.stride(0),
+            mid.stride(1),
+            mid.stride(2),
+            c_out.stride(0),
+            c_out.stride(1),
+            HAS_BIAS=(bias is not None),
+            SPLIT_K=split_k,
+            BLOCK_N=128,
+            num_warps=4,
+        )
+        return out if out is not None else c_out.view(*out_shape)
 
     if m_rows <= 16:
         block_m = 16
@@ -453,3 +763,215 @@ def triton_lm_head_argmax(
         num_warps=4,
     )
     return out_tok
+
+
+def triton_w8a16_linear_add_rmsnorm(
+    x: torch.Tensor,
+    w_q: torch.Tensor,
+    scales: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused W8A16 Split-K GEMM + in-place residual add + RMSNorm (zero [M, N] HBM round-trip)."""
+    n_out, k_in = w_q.shape
+    x_2d = x.contiguous().view(-1, k_in)
+    m_rows = x_2d.shape[0]
+    can_splitk_fused = (
+        TRITON_AVAILABLE
+        and x.is_cuda
+        and w_q.is_cuda
+        and residual.is_cuda
+        and residual.is_contiguous()
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and 0 < m_rows <= 16
+        and 0 < n_out <= 1280
+        and k_in >= 512
+    )
+    if not can_splitk_fused:
+        proj = triton_w8a16_linear(x, w_q, scales)
+        return triton_fused_add_rms_norm_inplace(proj, residual, norm_weight, eps)
+
+    split_k = 4 if k_in >= 2048 else 2
+    block_m = 16
+    block_n = 32
+    block_k = 128 if k_in >= 128 else 64
+    res_2d = residual.view(m_rows, n_out)
+    mid = torch.empty((m_rows, split_k, n_out), device=x.device, dtype=torch.float32)
+    norm_out = torch.empty((m_rows, n_out), device=x.device, dtype=residual.dtype)
+    _w8a16_splitk_s1_kernel[(1, triton.cdiv(n_out, block_n), split_k)](
+        x_2d,
+        w_q,
+        mid,
+        m_rows,
+        n_out,
+        k_in,
+        x_2d.stride(0),
+        x_2d.stride(1),
+        w_q.stride(0),
+        w_q.stride(1),
+        mid.stride(0),
+        mid.stride(1),
+        mid.stride(2),
+        SPLIT_K=split_k,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=4,
+        num_stages=3,
+    )
+    norm_bn = triton.next_power_of_2(n_out)
+    norm_warps = 4 if norm_bn <= 1024 else 8
+    _splitk_s2_add_rmsnorm_kernel[(m_rows,)](
+        mid,
+        scales,
+        res_2d,
+        norm_weight,
+        norm_out,
+        n_out,
+        eps,
+        mid.stride(0),
+        mid.stride(1),
+        mid.stride(2),
+        res_2d.stride(0),
+        res_2d.stride(1),
+        norm_out.stride(0),
+        norm_out.stride(1),
+        USE_SCALE=True,
+        SPLIT_K=split_k,
+        BLOCK_N=norm_bn,
+        num_warps=norm_warps,
+    )
+    return norm_out.view_as(residual), residual
+
+
+def triton_fp16_linear_evict(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """L2-streaming FP16/BF16 linear for small-M wide-N decode (e.g. Gate+Up), else F.linear."""
+    n_out, k_in = weight.shape
+    out_shape = (*x.shape[:-1], n_out)
+    x_2d = x.contiguous().view(-1, k_in)
+    m_rows = x_2d.shape[0]
+    can_use = (
+        TRITON_AVAILABLE
+        and x.is_cuda
+        and weight.is_cuda
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and weight.dtype == x.dtype
+        and 0 < m_rows <= 16
+        and n_out >= 4096
+        and k_in >= 256
+    )
+    if not can_use:
+        return F.linear(x, weight, bias)
+
+    out = torch.empty((m_rows, n_out), device=x.device, dtype=x.dtype)
+    bias_ptr = bias if bias is not None else out
+    block_m = 16
+    block_n = 64
+    block_k = 64
+    _fp16_evict_linear_kernel[(1, triton.cdiv(n_out, block_n))](
+        x_2d,
+        weight,
+        bias_ptr,
+        out,
+        m_rows,
+        n_out,
+        k_in,
+        x_2d.stride(0),
+        x_2d.stride(1),
+        weight.stride(0),
+        weight.stride(1),
+        out.stride(0),
+        out.stride(1),
+        HAS_BIAS=(bias is not None),
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=4,
+        num_stages=3,
+    )
+    return out.view(*out_shape)
+
+
+def triton_fp16_linear_add_rmsnorm(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused FP16/BF16 Split-K GEMM + in-place residual add + RMSNorm for small-M decode."""
+    n_out, k_in = weight.shape
+    x_2d = x.contiguous().view(-1, k_in)
+    m_rows = x_2d.shape[0]
+    use_sk4 = 0 < m_rows <= 16 and 0 < n_out <= 1280 and k_in >= 2048
+    use_sk2 = 0 < m_rows <= 8 and 0 < n_out <= 1280 and 512 <= k_in < 2048
+    can_use = (
+        TRITON_AVAILABLE
+        and x.is_cuda
+        and weight.is_cuda
+        and residual.is_cuda
+        and residual.is_contiguous()
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and weight.dtype == x.dtype
+        and (use_sk4 or use_sk2)
+    )
+    if not can_use:
+        proj = F.linear(x, weight)
+        return triton_fused_add_rms_norm_inplace(proj, residual, norm_weight, eps)
+
+    split_k = 4 if use_sk4 else 2
+    block_m = 16
+    block_n = 32
+    block_k = 128 if use_sk4 else 64
+    res_2d = residual.view(m_rows, n_out)
+    mid = torch.empty((m_rows, split_k, n_out), device=x.device, dtype=torch.float32)
+    norm_out = torch.empty((m_rows, n_out), device=x.device, dtype=residual.dtype)
+    _fp16_splitk_s1_kernel[(1, triton.cdiv(n_out, block_n), split_k)](
+        x_2d,
+        weight,
+        mid,
+        m_rows,
+        n_out,
+        k_in,
+        x_2d.stride(0),
+        x_2d.stride(1),
+        weight.stride(0),
+        weight.stride(1),
+        mid.stride(0),
+        mid.stride(1),
+        mid.stride(2),
+        SPLIT_K=split_k,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=4,
+        num_stages=3,
+    )
+    norm_bn = triton.next_power_of_2(n_out)
+    norm_warps = 4 if norm_bn <= 1024 else 8
+    _splitk_s2_add_rmsnorm_kernel[(m_rows,)](
+        mid,
+        norm_weight,
+        res_2d,
+        norm_weight,
+        norm_out,
+        n_out,
+        eps,
+        mid.stride(0),
+        mid.stride(1),
+        mid.stride(2),
+        res_2d.stride(0),
+        res_2d.stride(1),
+        norm_out.stride(0),
+        norm_out.stride(1),
+        USE_SCALE=False,
+        SPLIT_K=split_k,
+        BLOCK_N=norm_bn,
+        num_warps=norm_warps,
+    )
+    return norm_out.view_as(residual), residual

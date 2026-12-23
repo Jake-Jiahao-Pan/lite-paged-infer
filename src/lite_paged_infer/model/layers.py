@@ -11,13 +11,18 @@ from lite_paged_infer.kernels import (
     TRITON_AVAILABLE,
     quantize_weight_int4_asym_coalesced,
     quantize_weight_int8_per_channel,
+    triton_fp16_linear_add_rmsnorm,
+    triton_fp16_linear_evict,
+    triton_fused_add_rms_norm_inplace,
     triton_fused_qkv_rope_and_kv_write,
     triton_rms_norm,
     triton_silu_and_mul,
     triton_w4a16_fused_gate_up_silu,
     triton_w4a16_linear,
+    triton_w4a16_linear_add_rmsnorm,
     triton_w8a16_fused_gate_up_silu,
     triton_w8a16_linear,
+    triton_w8a16_linear_add_rmsnorm,
 )
 from lite_paged_infer.kv_cache.cache_pool import get_hadamard_matrix, paged_attention_varlen
 from lite_paged_infer.model.config import ModelConfig
@@ -320,14 +325,81 @@ class SwiGLU(nn.Module):
             and self._gate_up_weight.device == x.device
             and self._gate_up_weight.dtype == x.dtype
         ):
-            gu = F.linear(x, self._gate_up_weight)
+            if use_triton and TRITON_AVAILABLE and x.is_cuda:
+                gu = triton_fp16_linear_evict(x, self._gate_up_weight)
+                act = triton_silu_and_mul(gu)
+            else:
+                gu = F.linear(x, self._gate_up_weight)
+                gate, up = gu.chunk(2, dim=-1)
+                act = F.silu(gate) * up
+            return self.down_proj(act)
+        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+
+    def forward_with_add_norm(
+        self,
+        x: torch.Tensor,
+        residual: torch.Tensor,
+        norm_weight: torch.Tensor,
+        eps: float,
+        use_triton: bool = True,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run SwiGLU with fused down_proj Split-K + in-place residual add + RMSNorm."""
+        if self._gate_up_w4 is not None:
+            assert (
+                self._gate_up_w4_s is not None
+                and self._gate_up_w4_m is not None
+                and self._down_w4 is not None
+                and self._down_w4_s is not None
+                and self._down_w4_m is not None
+            )
+            act = triton_w4a16_fused_gate_up_silu(
+                x,
+                self._gate_up_w4,
+                self._gate_up_w4_s,
+                self._gate_up_w4_m,
+                group_size=self._gate_up_w4_gs,
+                tile_k=self._gate_up_w4_tk,
+            )
+            return triton_w4a16_linear_add_rmsnorm(
+                act,
+                self._down_w4,
+                self._down_w4_s,
+                self._down_w4_m,
+                residual,
+                norm_weight,
+                eps=eps,
+                group_size=self._down_w4_gs,
+                tile_k=self._down_w4_tk,
+            )
+        if self._gate_up_w8 is not None:
+            assert (
+                self._gate_up_s is not None
+                and self._down_w8 is not None
+                and self._down_s is not None
+            )
+            gu = triton_w8a16_linear(x, self._gate_up_w8, self._gate_up_s)
             if use_triton and TRITON_AVAILABLE and x.is_cuda:
                 act = triton_silu_and_mul(gu)
             else:
                 gate, up = gu.chunk(2, dim=-1)
                 act = F.silu(gate) * up
-            return self.down_proj(act)
-        return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
+            return triton_w8a16_linear_add_rmsnorm(
+                act, self._down_w8, self._down_s, residual, norm_weight, eps=eps
+            )
+        if (
+            self._gate_up_weight is not None
+            and self._gate_up_weight.device == x.device
+            and self._gate_up_weight.dtype == x.dtype
+            and self.down_proj.weight is not None
+        ):
+            if use_triton and TRITON_AVAILABLE and x.is_cuda:
+                gu = triton_fp16_linear_evict(x, self._gate_up_weight)
+                act = triton_silu_and_mul(gu)
+                return triton_fp16_linear_add_rmsnorm(
+                    act, self.down_proj.weight, residual, norm_weight, eps=eps
+                )
+        mlp_out = self.forward(x, use_triton=use_triton)
+        return triton_fused_add_rms_norm_inplace(mlp_out, residual, norm_weight, eps)
 
 
 class CausalSelfAttention(nn.Module):
@@ -457,6 +529,25 @@ class CausalSelfAttention(nn.Module):
         if use_had_folded and self._has_had_folded_o():
             return _linear_op(x, self._o_weight_had, None, self._o_w8_had, self._o_s_had)
         return _linear_op(x, self.o_proj.weight, None, self._o_w8, self._o_s)
+
+    def project_o_with_add_norm(
+        self,
+        attn_out: torch.Tensor,
+        residual: torch.Tensor,
+        norm_weight: torch.Tensor,
+        eps: float,
+        use_had_folded: bool = False,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Run o_proj with fused Split-K + in-place residual add + RMSNorm."""
+        x = attn_out.reshape(attn_out.shape[0], self.q_dim)
+        if use_had_folded and self._has_had_folded_o():
+            w_fp, w8, w8_s = self._o_weight_had, self._o_w8_had, self._o_s_had
+        else:
+            w_fp, w8, w8_s = self.o_proj.weight, self._o_w8, self._o_s
+        if w8 is not None and w8_s is not None and w8.device == x.device:
+            return triton_w8a16_linear_add_rmsnorm(x, w8, w8_s, residual, norm_weight, eps=eps)
+        assert w_fp is not None
+        return triton_fp16_linear_add_rmsnorm(x, w_fp, residual, norm_weight, eps=eps)
 
     def _project_qkv(
         self,
@@ -624,7 +715,8 @@ class CausalSelfAttention(nn.Module):
         cos_sin: tuple[torch.Tensor, torch.Tensor] | None = None,
         use_triton: bool = False,
         use_flash_decoding: bool = True,
-    ) -> torch.Tensor:
+        add_norm: tuple[torch.Tensor, torch.Tensor, float] | None = None,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """Varlen ragged attention over non-contiguous physical KV blocks."""
         is_had = paged_pool.kv_quant == "int8_had"
         k_scales = paged_pool.k_scales[self.layer_idx] if paged_pool.k_scales is not None else None
@@ -665,9 +757,12 @@ class CausalSelfAttention(nn.Module):
             v_scales=v_scales,
             use_flash_decoding=use_flash_decoding,
         )
-        if used_fused_had:
-            return self.project_o(attn_out, use_had_folded=True)
-        if is_had:
+        if not used_fused_had and is_had:
             h_mat = get_hadamard_matrix(self.head_dim, attn_out.device, attn_out.dtype)
             attn_out = attn_out @ h_mat
-        return self.project_o(attn_out, use_had_folded=False)
+        if add_norm is not None:
+            residual, norm_w, eps = add_norm
+            return self.project_o_with_add_norm(
+                attn_out, residual, norm_w, eps, use_had_folded=used_fused_had
+            )
+        return self.project_o(attn_out, use_had_folded=used_fused_had)

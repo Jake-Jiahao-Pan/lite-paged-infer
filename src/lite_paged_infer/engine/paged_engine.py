@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+import gc
 import math
 import time
 from typing import Any, Iterable, Sequence
@@ -234,7 +235,7 @@ class PagedLLMEngine:
                 and (block_size & (block_size - 1) == 0)
             )
             self._piecewise_buckets = (
-                [b for b in (64, 128, 256, 384, 512, 1024, 1408, 1536) if b <= max_num_batched_tokens]
+                [b for b in (32, 64, 128, 256, 384, 512, 1024, 1408, 1536) if b <= max_num_batched_tokens]
                 if pw_enabled
                 else []
             )
@@ -280,6 +281,24 @@ class PagedLLMEngine:
             self._get_or_capture_decode_graph(bucket)
         for t_bucket in self._piecewise_buckets:
             self._get_or_capture_piecewise_graph(t_bucket)
+
+    def close(self) -> None:
+        """Explicitly release captured CUDA graphs and private memory pools."""
+        self._decode_graphs.clear()
+        self._sampling_decode_graphs.clear()
+        self._piecewise_graphs.clear()
+        self._piecewise_workspace = None
+        self._cuda_graph_pool = None
+        gc.collect()
+        if self.device.type == "cuda":
+            torch.cuda.synchronize(self.device)
+            torch.cuda.empty_cache()
+
+    def __enter__(self) -> "PagedLLMEngine":
+        return self
+
+    def __exit__(self, exc_type: object, exc_val: object, exc_tb: object) -> None:
+        self.close()
 
     def _prepare_chunk_inputs(
         self, chunk: ScheduledChunk

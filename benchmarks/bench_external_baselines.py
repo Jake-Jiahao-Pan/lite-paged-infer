@@ -394,6 +394,7 @@ def main() -> None:
         ],
     )
     parser.add_argument("--plot-only", action="store_true")
+    parser.add_argument("--cooldown", type=float, default=3.0, help="Seconds to cool GPU between isolated runs.")
     args = parser.parse_args()
 
     out_dir = Path(__file__).resolve().parent / "results"
@@ -478,6 +479,8 @@ def main() -> None:
             f"| e2e={rec['e2e_time_s']:.3f}s | tpot_p50={rec['tpot_p50_ms']}",
             flush=True,
         )
+        if args.cooldown > 0:
+            time.sleep(args.cooldown)
 
     payload = {
         "model": Path(args.model_dir).name,

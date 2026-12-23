@@ -3,14 +3,20 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from lite_paged_infer.kernels.triton_rmsnorm import TRITON_AVAILABLE
+from lite_paged_infer.kernels.triton_rmsnorm import (
+    TRITON_AVAILABLE,
+    triton_fused_add_rms_norm_inplace,
+)
 from lite_paged_infer.kernels.triton_fused_ops import triton_silu_and_mul
 
 if TRITON_AVAILABLE:
     import triton
     import triton.language as tl
 
-    from lite_paged_infer.kernels.triton_w8a16 import _lm_head_argmax_s2_kernel
+    from lite_paged_infer.kernels.triton_w8a16 import (
+        _lm_head_argmax_s2_kernel,
+        _splitk_s2_add_rmsnorm_kernel,
+    )
 
     @triton.jit
     def _w4a16_bk128_linear_kernel(
@@ -890,3 +896,95 @@ def triton_w4a16_fused_gate_up_silu(
         return triton_silu_and_mul(gu)
     gate, up = gu.chunk(2, dim=-1)
     return F.silu(gate) * up
+
+
+def triton_w4a16_linear_add_rmsnorm(
+    x: torch.Tensor,
+    w_packed: torch.Tensor,
+    scales_t: torch.Tensor,
+    mins_t: torch.Tensor,
+    residual: torch.Tensor,
+    norm_weight: torch.Tensor,
+    eps: float = 1e-6,
+    group_size: int = 32,
+    tile_k: int = 128,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused W4A16 Split-K=4 GEMM + in-place residual add + RMSNorm (zero [M, N] HBM round-trip)."""
+    n_out, k_half = w_packed.shape
+    k_in = k_half * 2
+    x_2d = x.contiguous().view(-1, k_in)
+    m_rows = x_2d.shape[0]
+    can_splitk_fused = (
+        TRITON_AVAILABLE
+        and x.is_cuda
+        and w_packed.is_cuda
+        and residual.is_cuda
+        and residual.is_contiguous()
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and tile_k == 128
+        and group_size in (32, 64)
+        and k_in % 128 == 0
+        and 0 < m_rows <= 16
+        and 0 < n_out <= 1280
+        and k_in >= 2048
+    )
+    if not can_splitk_fused:
+        proj = triton_w4a16_linear(
+            x, w_packed, scales_t, mins_t, group_size=group_size, tile_k=tile_k
+        )
+        return triton_fused_add_rms_norm_inplace(proj, residual, norm_weight, eps)
+
+    split_k = 4
+    block_m = 16
+    block_n = 32
+    res_2d = residual.view(m_rows, n_out)
+    mid = torch.empty((m_rows, split_k, n_out), device=x.device, dtype=torch.float32)
+    norm_out = torch.empty((m_rows, n_out), device=x.device, dtype=residual.dtype)
+    _w4a16_bk128_splitk_s1_kernel[(1, triton.cdiv(n_out, block_n), split_k)](
+        x_2d,
+        w_packed,
+        scales_t,
+        mins_t,
+        mid,
+        m_rows,
+        n_out,
+        k_in,
+        x_2d.stride(0),
+        x_2d.stride(1),
+        w_packed.stride(0),
+        w_packed.stride(1),
+        scales_t.stride(0),
+        scales_t.stride(1),
+        mid.stride(0),
+        mid.stride(1),
+        mid.stride(2),
+        GROUP_SIZE=group_size,
+        SPLIT_K=split_k,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        num_warps=4,
+        num_stages=3,
+    )
+    norm_bn = triton.next_power_of_2(n_out)
+    norm_warps = 4 if norm_bn <= 1024 else 8
+    _splitk_s2_add_rmsnorm_kernel[(m_rows,)](
+        mid,
+        norm_weight,
+        res_2d,
+        norm_weight,
+        norm_out,
+        n_out,
+        eps,
+        mid.stride(0),
+        mid.stride(1),
+        mid.stride(2),
+        res_2d.stride(0),
+        res_2d.stride(1),
+        norm_out.stride(0),
+        norm_out.stride(1),
+        USE_SCALE=False,
+        SPLIT_K=split_k,
+        BLOCK_N=norm_bn,
+        num_warps=norm_warps,
+    )
+    return norm_out.view_as(residual), residual

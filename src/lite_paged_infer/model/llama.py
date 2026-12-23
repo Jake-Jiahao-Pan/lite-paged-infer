@@ -102,8 +102,34 @@ class DecoderBlock(nn.Module):
         residual: torch.Tensor | None = None,
         use_triton: bool = False,
         use_flash_decoding: bool = True,
+        next_norm: tuple[torch.Tensor, float] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         if use_triton and TRITON_AVAILABLE and hidden_states.is_cuda:
+            if next_norm is not None:
+                # Fused pipeline: `hidden_states` is pre-normed, `residual` holds the running stream.
+                assert residual is not None
+                mlp_in, residual = self.self_attn.forward_paged(
+                    hidden_states,
+                    position_ids=position_ids,
+                    rotary_emb=rotary_emb,
+                    paged_pool=paged_pool,
+                    batch_meta=batch_meta,
+                    cos_sin=cos_sin,
+                    use_triton=True,
+                    use_flash_decoding=use_flash_decoding,
+                    add_norm=(
+                        residual,
+                        self.post_attention_layernorm.weight,
+                        self.post_attention_layernorm.eps,
+                    ),
+                )
+                return self.mlp.forward_with_add_norm(
+                    mlp_in,
+                    residual,
+                    next_norm[0],
+                    next_norm[1],
+                    use_triton=True,
+                )
             if residual is None:
                 normed = self.input_layernorm(hidden_states, use_triton=True)
                 residual = hidden_states
@@ -114,7 +140,7 @@ class DecoderBlock(nn.Module):
                     self.input_layernorm.weight,
                     self.input_layernorm.eps,
                 )
-            attn_out = self.self_attn.forward_paged(
+            mlp_in, residual = self.self_attn.forward_paged(
                 normed,
                 position_ids=position_ids,
                 rotary_emb=rotary_emb,
@@ -123,12 +149,11 @@ class DecoderBlock(nn.Module):
                 cos_sin=cos_sin,
                 use_triton=True,
                 use_flash_decoding=use_flash_decoding,
-            )
-            mlp_in, residual = triton_fused_add_rms_norm_inplace(
-                attn_out,
-                residual,
-                self.post_attention_layernorm.weight,
-                self.post_attention_layernorm.eps,
+                add_norm=(
+                    residual,
+                    self.post_attention_layernorm.weight,
+                    self.post_attention_layernorm.eps,
+                ),
             )
             return self.mlp(mlp_in, use_triton=True), residual
 
@@ -273,6 +298,33 @@ class DecoderModel(nn.Module):
             max_pos_hint=batch_meta.max_pos_hint,
             dtype=hidden_states.dtype,
         )
+        if use_triton and TRITON_AVAILABLE and hidden_states.is_cuda:
+            num_layers = len(self.layers)
+            residual = hidden_states
+            normed = self.layers[0].input_layernorm(hidden_states, use_triton=True)
+            for idx, layer in enumerate(self.layers):
+                next_norm = (
+                    (
+                        self.layers[idx + 1].input_layernorm.weight,
+                        self.layers[idx + 1].input_layernorm.eps,
+                    )
+                    if idx + 1 < num_layers
+                    else (self.norm.weight, self.norm.eps)
+                )
+                normed, residual = layer.forward_paged(
+                    normed,
+                    position_ids=position_ids,
+                    rotary_emb=self.rotary_emb,
+                    paged_pool=paged_pool,
+                    batch_meta=batch_meta,
+                    cos_sin=cos_sin,
+                    residual=residual,
+                    use_triton=True,
+                    use_flash_decoding=use_flash_decoding,
+                    next_norm=next_norm,
+                )
+            return normed
+
         if not use_triton:
             batch_meta.ensure_attention_masks(paged_pool.block_size)
         residual: torch.Tensor | None = None
@@ -285,15 +337,10 @@ class DecoderModel(nn.Module):
                 batch_meta=batch_meta,
                 cos_sin=cos_sin,
                 residual=residual,
-                use_triton=use_triton,
+                use_triton=False,
                 use_flash_decoding=use_flash_decoding,
             )
         assert residual is not None
-        if use_triton and TRITON_AVAILABLE and hidden_states.is_cuda:
-            normed, _ = triton_fused_add_rms_norm_inplace(
-                hidden_states, residual, self.norm.weight, self.norm.eps
-            )
-            return normed
         return self.norm(residual + hidden_states)
 
     def forward_piecewise_head(
