@@ -14,8 +14,18 @@ from lite_paged_infer.kernels.triton_paged_attention import (
     triton_paged_decode_attention,
     triton_paged_prefill_attention,
 )
+from lite_paged_infer.kernels.triton_w4a16 import (
+    dequantize_weight_int4_asym_coalesced,
+    quantize_weight_int4_asym_coalesced,
+    triton_w4a16_embedding,
+    triton_w4a16_fused_gate_up_silu,
+    triton_w4a16_linear,
+    triton_w4a16_lm_head_argmax,
+)
 from lite_paged_infer.kernels.triton_w8a16 import (
     quantize_weight_int8_per_channel,
+    triton_lm_head_argmax,
+    triton_w8a16_fused_gate_up_silu,
     triton_w8a16_linear,
 )
 
@@ -32,4 +42,12 @@ __all__ = [
     "triton_paged_decode_attention",
     "quantize_weight_int8_per_channel",
     "triton_w8a16_linear",
+    "triton_w8a16_fused_gate_up_silu",
+    "triton_lm_head_argmax",
+    "quantize_weight_int4_asym_coalesced",
+    "dequantize_weight_int4_asym_coalesced",
+    "triton_w4a16_embedding",
+    "triton_w4a16_linear",
+    "triton_w4a16_lm_head_argmax",
+    "triton_w4a16_fused_gate_up_silu",
 ]

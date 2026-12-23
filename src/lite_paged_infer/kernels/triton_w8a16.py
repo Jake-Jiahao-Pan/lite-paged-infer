@@ -50,6 +50,7 @@ if TRITON_AVAILABLE:
                 b_q_ptr + offs_n[:, None] * stride_bn + offs_k[None, :] * stride_bk,
                 mask=b_mask,
                 other=0,
+                eviction_policy="evict_first",
             )
             acc += tl.dot(a, tl.trans(b_q.to(a.dtype)))
 
@@ -65,6 +66,166 @@ if TRITON_AVAILABLE:
             out.to(c_ptr.dtype.element_ty),
             mask=c_mask,
         )
+
+    @triton.jit
+    def _w8a16_fused_gate_up_silu_kernel(
+        a_ptr,
+        w_q_ptr,
+        w_s_ptr,
+        out_ptr,
+        M,
+        I,
+        K,
+        stride_am,
+        stride_ak,
+        stride_wn,
+        stride_wk,
+        stride_om,
+        stride_oi,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ) -> None:
+        """Fused W8A16 Gate+Up projection + SiLU(gate)*up epilogue in a single kernel pass."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask = offs_n < I
+
+        acc_g = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        acc_u = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+
+        for k0 in range(0, K, BLOCK_K):
+            offs_k = k0 + tl.arange(0, BLOCK_K)
+            a_mask = (offs_m[:, None] < M) & (offs_k[None, :] < K)
+            b_mask = n_mask[:, None] & (offs_k[None, :] < K)
+            a = tl.load(
+                a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak,
+                mask=a_mask,
+                other=0.0,
+            )
+            wg = tl.load(
+                w_q_ptr + offs_n[:, None] * stride_wn + offs_k[None, :] * stride_wk,
+                mask=b_mask,
+                other=0,
+                eviction_policy="evict_first",
+            )
+            wu = tl.load(
+                w_q_ptr + (I + offs_n[:, None]) * stride_wn + offs_k[None, :] * stride_wk,
+                mask=b_mask,
+                other=0,
+                eviction_policy="evict_first",
+            )
+            acc_g += tl.dot(a, tl.trans(wg.to(a.dtype)))
+            acc_u += tl.dot(a, tl.trans(wu.to(a.dtype)))
+
+        sg = tl.load(w_s_ptr + offs_n, mask=n_mask, other=1.0).to(tl.float32)
+        su = tl.load(w_s_ptr + I + offs_n, mask=n_mask, other=1.0).to(tl.float32)
+        gate = acc_g * sg[None, :]
+        up = acc_u * su[None, :]
+        act = (gate * tl.sigmoid(gate)) * up
+
+        c_mask = (offs_m[:, None] < M) & n_mask[None, :]
+        tl.store(
+            out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_oi,
+            act.to(out_ptr.dtype.element_ty),
+            mask=c_mask,
+        )
+
+    @triton.jit
+    def _lm_head_argmax_s1_kernel(
+        a_ptr,
+        w_ptr,
+        w_s_ptr,
+        blk_val_ptr,
+        blk_idx_ptr,
+        M,
+        V,
+        K,
+        stride_am,
+        stride_ak,
+        stride_wn,
+        stride_wk,
+        stride_bm,
+        stride_bn,
+        USE_INT8_W: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ) -> None:
+        """Fused FP16 or W8A16 LM-Head projection + per-tile argmax (avoids [M, V] HBM write)."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        n_mask = offs_n < V
+        m_mask = offs_m < M
+
+        acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            offs_k = k0 + tl.arange(0, BLOCK_K)
+            a_mask = m_mask[:, None] & (offs_k[None, :] < K)
+            b_mask = n_mask[:, None] & (offs_k[None, :] < K)
+            a = tl.load(
+                a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak,
+                mask=a_mask,
+                other=0.0,
+            )
+            w_tile = tl.load(
+                w_ptr + offs_n[:, None] * stride_wn + offs_k[None, :] * stride_wk,
+                mask=b_mask,
+                other=0,
+                eviction_policy="evict_first",
+            )
+            if USE_INT8_W:
+                acc += tl.dot(a, tl.trans(w_tile.to(a.dtype)))
+            else:
+                acc += tl.dot(a, tl.trans(w_tile))
+
+        if USE_INT8_W:
+            sc = tl.load(w_s_ptr + offs_n, mask=n_mask, other=1.0).to(tl.float32)
+            logits = tl.where(n_mask[None, :], acc * sc[None, :], -float("inf"))
+        else:
+            logits = tl.where(n_mask[None, :], acc, -float("inf"))
+
+        max_v, local_i = tl.max(logits, axis=1, return_indices=True)
+        global_i = pid_n * BLOCK_N + local_i
+        tl.store(blk_val_ptr + offs_m * stride_bm + pid_n * stride_bn, max_v, mask=m_mask)
+        tl.store(
+            blk_idx_ptr + offs_m * stride_bm + pid_n * stride_bn,
+            global_i.to(tl.int64),
+            mask=m_mask,
+        )
+
+    @triton.jit
+    def _lm_head_argmax_s2_kernel(
+        blk_val_ptr,
+        blk_idx_ptr,
+        out_tok_ptr,
+        num_blocks,
+        stride_bm,
+        stride_bn,
+        BLOCK_B: tl.constexpr,
+    ) -> None:
+        """Stage 2 exact reduction across vocab-tile argmax candidates."""
+        m_idx = tl.program_id(0)
+        best_v = -float("inf")
+        best_i = tl.zeros((), dtype=tl.int64)
+        for b0 in range(0, num_blocks, BLOCK_B):
+            offs_b = b0 + tl.arange(0, BLOCK_B)
+            mask = offs_b < num_blocks
+            vals = tl.load(
+                blk_val_ptr + m_idx * stride_bm + offs_b * stride_bn,
+                mask=mask,
+                other=-float("inf"),
+            )
+            cur_v, loc = tl.max(vals, axis=0, return_indices=True)
+            cur_i = tl.load(blk_idx_ptr + m_idx * stride_bm + (b0 + loc) * stride_bn)
+            is_better = cur_v > best_v
+            best_v = tl.where(is_better, cur_v, best_v)
+            best_i = tl.where(is_better, cur_i, best_i)
+        tl.store(out_tok_ptr + m_idx, best_i)
 
 
 def quantize_weight_int8_per_channel(
@@ -153,3 +314,142 @@ def triton_w8a16_linear(
         num_stages=3,
     )
     return out if out is not None else c_out.view(*out_shape)
+
+
+def triton_w8a16_fused_gate_up_silu(
+    x: torch.Tensor,
+    w_q: torch.Tensor,
+    scales: torch.Tensor,
+) -> torch.Tensor:
+    """Compute silu(x @ W_gate.T) * (x @ W_up.T) in one fused W8A16 Triton kernel."""
+    inter = w_q.shape[0] // 2
+    k_in = w_q.shape[1]
+    out_shape = (*x.shape[:-1], inter)
+    x_2d = x.contiguous().view(-1, k_in)
+    m_rows = x_2d.shape[0]
+
+    can_use_triton = (
+        TRITON_AVAILABLE
+        and x.is_cuda
+        and w_q.is_cuda
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and m_rows > 0
+        and m_rows <= 32
+        and inter >= 64
+        and k_in >= 64
+    )
+    if not can_use_triton:
+        gu = triton_w8a16_linear(x, w_q, scales)
+        gate, up = gu.chunk(2, dim=-1)
+        return F.silu(gate) * up
+
+    out = torch.empty((m_rows, inter), device=x.device, dtype=x.dtype)
+    block_m = 16 if m_rows <= 16 else 32
+    block_n = 64
+    block_k = 128 if k_in >= 128 else 64
+    grid = (triton.cdiv(m_rows, block_m), triton.cdiv(inter, block_n))
+    _w8a16_fused_gate_up_silu_kernel[grid](
+        x_2d,
+        w_q,
+        scales,
+        out,
+        m_rows,
+        inter,
+        k_in,
+        x_2d.stride(0),
+        x_2d.stride(1),
+        w_q.stride(0),
+        w_q.stride(1),
+        out.stride(0),
+        out.stride(1),
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=4,
+        num_stages=3,
+    )
+    return out.view(*out_shape)
+
+
+def triton_lm_head_argmax(
+    x: torch.Tensor,
+    weight: torch.Tensor | None,
+    w8: torch.Tensor | None = None,
+    w8_scales: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Compute greedy argmax(x @ W_lm.T) in registers without materializing [M, V] logits."""
+    x_2d = x.contiguous().view(-1, x.shape[-1])
+    m_rows, k_in = x_2d.shape
+    use_int8 = w8 is not None and w8_scales is not None
+    w_ref = w8 if use_int8 else weight
+    assert w_ref is not None
+    vocab_size = w_ref.shape[0]
+    if m_rows == 0:
+        return torch.empty((0,), device=x.device, dtype=torch.long)
+
+    can_use_triton = (
+        TRITON_AVAILABLE
+        and x.is_cuda
+        and w_ref.is_cuda
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and k_in >= 64
+        and vocab_size >= 64
+    )
+    if not can_use_triton:
+        if use_int8:
+            assert w8 is not None and w8_scales is not None
+            logits = triton_w8a16_linear(x_2d, w8, w8_scales)
+        else:
+            assert weight is not None
+            logits = F.linear(x_2d, weight)
+        return torch.argmax(logits, dim=-1)
+
+    if use_int8:
+        block_m = 16 if m_rows <= 16 else 32
+        block_n = 64
+        block_k = 128 if k_in >= 128 else 64
+    else:
+        block_m = 16 if m_rows <= 16 else 32
+        block_n = 128 if m_rows >= 12 else 64
+        block_k = 64 if block_n == 128 else (128 if k_in >= 128 else 64)
+
+    num_n_blocks = triton.cdiv(vocab_size, block_n)
+    blk_val = torch.empty((m_rows, num_n_blocks), device=x.device, dtype=torch.float32)
+    blk_idx = torch.empty((m_rows, num_n_blocks), device=x.device, dtype=torch.int64)
+    out_tok = torch.empty((m_rows,), device=x.device, dtype=torch.int64)
+
+    s_ptr = w8_scales if use_int8 else w_ref
+    assert s_ptr is not None
+    _lm_head_argmax_s1_kernel[(triton.cdiv(m_rows, block_m), num_n_blocks)](
+        x_2d,
+        w_ref,
+        s_ptr,
+        blk_val,
+        blk_idx,
+        m_rows,
+        vocab_size,
+        k_in,
+        x_2d.stride(0),
+        x_2d.stride(1),
+        w_ref.stride(0),
+        w_ref.stride(1),
+        blk_val.stride(0),
+        blk_val.stride(1),
+        USE_INT8_W=use_int8,
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=4,
+        num_stages=3,
+    )
+    _lm_head_argmax_s2_kernel[(m_rows,)](
+        blk_val,
+        blk_idx,
+        out_tok,
+        num_n_blocks,
+        blk_val.stride(0),
+        blk_val.stride(1),
+        BLOCK_B=256,
+        num_warps=4,
+    )
+    return out_tok

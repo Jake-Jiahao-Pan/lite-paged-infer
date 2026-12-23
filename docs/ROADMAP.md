@@ -18,16 +18,22 @@ This roadmap tracks the evolution of `lite-paged-infer` from a PyTorch paged-KV 
 - [x] **Shared-Workspace FULL + PIECEWISE CUDA Graphs (`[2..16]` decode, `[64..1536]` mixed/prefill)** & **Zero-Duplicate Fused Weights**
 - [x] **Real `Qwen2.5-0.5B-Instruct` Verification & External Baselines vs. HF & vLLM 0.19.0**:
   - 100% EN/ZH exact greedy parity vs HF `transformers` (`hf_real_parity.json`)
-  - Real `wikitext-2-raw-v1` evaluation (`real_model_int8_eval.json`) across `FP16`, `INT8`, `INT8-Had`, `W8A16`, and `W8A16 + INT8-Had`
+  - Real `wikitext-2-raw-v1` evaluation (`real_model_int8_eval.json`) across `FP16`, `INT8`, `INT8-Had`, `W8A16`, `W8A16 + INT8-Had`, and `W4-AWQ`
 
-## Phase 3: Async Pipelining, W8A16, Native Triton INT8-Had & Speculative Decoding (Completed)
-- [x] **Async Overlapped Double-Buffered Decode Pipeline + In-Graph Token Patching (`triton_patch_next_input_ids`)**: Overlaps CPU scheduling, slot preparation, and WDDM graph dispatch behind GPU replay, pushing lossless **FP16** throughput to **`1420.20 tok/s` (`1.044 s`)** (`+10.5%` faster than `vLLM 0.19.0 CUDA Graph` at `1285.17 tok/s`)
-- [x] **Fused Triton `W8A16` Linear + Tied INT8 Embedding/LM-Head (`triton_w8a16.py`)**: Per-channel `int8` weight-only `tl.dot` kernel freeing FP16 weight buffers and sharing tied vocab storage—hitting **`2414.43 tok/s` (`0.614 s`)**, cutting total Peak VRAM to **`622.6 MB` (`-49.5%`)** with `-0.43%` lower WikiText-2 PPL (`21.53` vs FP16 `21.62`)
-- [x] **In-Kernel Triton Hadamard + Pre-Folded `o_proj` (`int8_had`)**: Enables FULL & Piecewise CUDA Graphs for `int8_had` (`1413.52 tok/s` standalone FP16+Had; `2369.82 tok/s` at **`615.3 MB`** peak VRAM with `W8A16+INT8-Had`)
-- [x] **Lossless Prompt-Lookup Speculative Decoding (`speculative_draft_tokens`)**: Suffix n-gram drafting + Piecewise CUDA Graph verification with KV slot rollback (`3.38x–3.43x` speedup on RAG context-copying at `90.6%` acceptance and `4/4` bit-exact parity)
+## Phase 3: Async Pipelining, `W8A16`, Native Triton `INT8-Had` & Speculative Decoding (Completed)
+- [x] **Async Overlapped Double-Buffered Decode Pipeline + In-Graph Token Patching (`triton_patch_next_input_ids`)**
+- [x] **Fused Triton `W8A16` Linear + Tied INT8 Embedding/LM-Head (`triton_w8a16.py`)**
+- [x] **In-Kernel Triton Hadamard + Pre-Folded `o_proj` (`int8_had`)**
+- [x] **Lossless Prompt-Lookup Speculative Decoding (`speculative_draft_tokens`)**
 
-## Phase 4: Upstream PR Sprint & Future Extensions (Active)
+## Phase 4: Greedy-Native Fused LM-Head Argmax, EOS-Safe Async & True-Folded AWQ `W4A16` (Completed)
+- [x] **Unified Fused `FP16` / `W8A16` / `W4A16` LM-Head + Block-Argmax & Greedy-Native CUDA Graphs**: Eliminates `[B, 151936]` HBM logit materialization on greedy decode (`-26.6 MB` VRAM; `0.340 ms` W4 / `0.528 ms` W8 / `1.038 ms` FP16 vs `1.064 ms` cuBLAS FP16), lifting `FP16` isolated to **`1504.4 tok/s` (`0.985 s`)**, `INT8-Had` to **`1540.7 tok/s` (`0.962 s`)**, and `W8A16` to **`2523.4 tok/s` (`0.587 s`, `597–605 MB` VRAM)**
+- [x] **EOS-Safe Async Decode Overlap**: Deferred block release (`defer_free_ids`) enables async pipelining under `ignore_eos=False` with 100% exact token parity and zero leaked blocks
+- [x] **True-Folded AWQ `W4A16` + Transposed `[G, N]` Scales + Deterministic `Split-K=4` (`triton_w4a16.py`, `awq.py`)**: Zero-overhead folded AWQ calibration (`g32`) + 1D coalesced scales/mins + `Split-K=4` `down_proj` (`1.045 ms` across 24 layers) + single-kernel tied 4-bit embedding breaks **`3018.40 tok/s` (`0.491 s`, `2.26x` vs vLLM 0.19, `20.16x` vs HF)** at **`455.05 MB` Peak VRAM (`-62.3%`)** with `23.07` WikiText-2 PPL (strictly zero-leakage calibration)
+- [x] **Sub-1ms TPOT Speculative RAG (`bench_speculative.py`)**: `3370.6 tok/s` (`W8A16`, `0.95 ms` TPOT, `3.82x`) and `3180.3 tok/s` (`W4-AWQ`, `0.95 ms` TPOT, `3.61x`)
+
+## Phase 5: Upstream PR Sprint & Future Extensions (Active)
 Use the scheduler, KV cache, and Triton kernel foundation to contribute upstream (see [PR_SPRINT_GUIDE.md](PR_SPRINT_GUIDE.md)):
 - **Target 1 (`vllm-project/vllm`)**: `v1/core` KV cache manager edge cases, prefix caching test coverage, and scheduler invariants
 - **Target 2 (`huggingface/transformers`)**: `DynamicCache` / `StaticCache` GQA and RoPE validation fixes
-- **Potential Future Extensions**: AWQ/GPTQ-calibrated `W4A16` (addressing uncalibrated 0.5B `INT4` perplexity sensitivity), continuous multi-tenant HTTP/SSE frontend, and BF16 multi-GPU tensor parallelism
+- **Potential Future Extensions**: Continuous multi-tenant OpenAI-compatible HTTP/SSE server, BF16 multi-GPU tensor parallelism, and 7B/32L+ AWQ/Marlin kernel benchmarks

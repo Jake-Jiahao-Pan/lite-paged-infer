@@ -115,8 +115,17 @@ def _run_lite_engine(backend: str, model_dir: str, specs: list[WorkloadSpec], ma
         "paged_triton_had_graph": ("Paged Triton + INT8-Had KV + CUDAGraph (ours)", True, True, "int8_had", "none"),
         "paged_triton_w8a16_graph": ("Paged Triton W8A16 + CUDAGraph (ours, INT8 Wt)", True, True, "none", "int8"),
         "paged_triton_w8kv8had_graph": ("Paged Triton W8A16+INT8-Had + CUDAGraph (ours)", True, True, "int8_had", "int8"),
+        "paged_triton_w4awq_graph": ("Paged Triton W4-AWQ + CUDAGraph (ours, INT4 Wt)", True, True, "none", "int4_awq"),
     }
     label, use_triton, use_graph, kv_q, w_q = cfg_map[backend]
+    awq_calib_tokens = None
+    if w_q == "int4_awq":
+        from transformers import AutoTokenizer
+        from lite_paged_infer.model.awq import DEFAULT_AWQ_CALIB_TEXTS
+
+        tok = AutoTokenizer.from_pretrained(model_dir, local_files_only=True)
+        awq_calib_tokens = [tok.encode(t, add_special_tokens=False) for t in DEFAULT_AWQ_CALIB_TEXTS]
+
     eng = PagedLLMEngine(
         model,
         num_blocks=512,
@@ -128,6 +137,8 @@ def _run_lite_engine(backend: str, model_dir: str, specs: list[WorkloadSpec], ma
         kv_dtype=torch.float16,
         kv_quant=kv_q,
         weight_quant=w_q,
+        awq_group_size=32,
+        awq_calibration_tokens=awq_calib_tokens,
         use_triton=use_triton,
         use_flash_decoding=True,
         use_cuda_graph=use_graph,
@@ -303,11 +314,12 @@ def plot_external_baselines(payload: dict, out_path: Path) -> None:
         "Paged Triton + INT8-Had KV + CUDAGraph (ours)": "#17becf",
         "Paged Triton W8A16 + CUDAGraph (ours, INT8 Wt)": "#e6ab02",
         "Paged Triton W8A16+INT8-Had + CUDAGraph (ours)": "#d95f02",
+        "Paged Triton W4-AWQ + CUDAGraph (ours, INT4 Wt)": "#984ea3",
     }
     colors = [color_map.get(lbl, "#386cb0") for lbl in labels]
 
     plt.style.use("seaborn-v0_8-whitegrid")
-    fig, axes = plt.subplots(1, 2, figsize=(15.0, 6.2), dpi=180)
+    fig, axes = plt.subplots(1, 2, figsize=(15.4, 6.8), dpi=180)
     y_pos = list(range(len(labels)))
 
     # Panel 1: Output Throughput (tokens/s)
@@ -320,7 +332,7 @@ def plot_external_baselines(payload: dict, out_path: Path) -> None:
         f"Real Qwen2.5-0.5B-Instruct (FP16) Serving Throughput\n"
         f"{payload['hardware']} | 24 Skewed Requests (conc={payload['max_num_seqs']})"
     )
-    axes[0].set_xlim(0, max(out_tps) * 1.18)
+    axes[0].set_xlim(0, max(out_tps) * 1.24)
     for bar, val in zip(bars1, out_tps):
         axes[0].text(
             val + max(out_tps) * 0.015,
@@ -376,6 +388,7 @@ def main() -> None:
             "paged_triton_had_graph",
             "paged_triton_w8a16_graph",
             "paged_triton_w8kv8had_graph",
+            "paged_triton_w4awq_graph",
             "vllm_eager",
             "vllm_graph",
         ],
@@ -407,6 +420,7 @@ def main() -> None:
             "paged_triton_had_graph",
             "paged_triton_w8a16_graph",
             "paged_triton_w8kv8had_graph",
+            "paged_triton_w4awq_graph",
         ):
             rec = _run_lite_engine(args.backend, args.model_dir, specs, args.max_num_seqs)
         elif args.backend == "vllm_eager":
@@ -429,6 +443,7 @@ def main() -> None:
         "paged_triton_had_graph",
         "paged_triton_w8a16_graph",
         "paged_triton_w8kv8had_graph",
+        "paged_triton_w4awq_graph",
     ]
     results: list[dict] = []
     for backend in order:

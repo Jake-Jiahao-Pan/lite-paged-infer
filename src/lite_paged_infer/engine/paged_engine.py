@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 import math
 import time
-from typing import Any, Iterable
+from typing import Any, Iterable, Sequence
 
 import numpy as np
 import torch
@@ -57,7 +57,7 @@ class _DecodeGraphEntry:
     patch_src_row: torch.Tensor
     sample_indices: torch.Tensor
     batch_meta: PagedBatchMetadata
-    output_logits: torch.Tensor
+    output_logits: torch.Tensor | None
     output_argmax: torch.Tensor
     prev_real_b: list[int]             # tracked per double buffer
 
@@ -134,16 +134,29 @@ class PagedLLMEngine:
         kv_dtype: torch.dtype | None = None,
         kv_quant: str = "none",
         weight_quant: str = "none",
+        awq_group_size: int = 32,
+        awq_calibration_tokens: Sequence[Sequence[int]] | None = None,
+        awq_quantize_lm_head: bool = True,
         speculative_draft_tokens: int = 0,
         use_triton: bool = False,
         use_flash_decoding: bool = True,
         use_cuda_graph: bool = True,
     ) -> None:
-        if weight_quant not in ("none", "int8"):
-            raise ValueError(f"Unsupported weight_quant={weight_quant!r}, expected 'none' or 'int8'")
+        if weight_quant not in ("none", "int8", "int4_awq"):
+            raise ValueError(
+                f"Unsupported weight_quant={weight_quant!r}, expected 'none', 'int8', or 'int4_awq'"
+            )
         self.model = model
         self.model.prepare_hadamard_o_proj(kv_quant == "int8_had")
-        if weight_quant == "int8" or self.model.weight_quant == "int8":
+        if weight_quant == "int4_awq" or self.model.weight_quant == "int4_awq":
+            self.model.quantize_weights_int4_awq(
+                calibration_token_ids=awq_calibration_tokens,
+                group_size=awq_group_size,
+                quantize_lm_head=awq_quantize_lm_head,
+            )
+            if next(model.parameters()).device.type == "cuda":
+                torch.cuda.empty_cache()
+        elif weight_quant == "int8" or self.model.weight_quant == "int8":
             self.model.quantize_weights_int8()
             if next(model.parameters()).device.type == "cuda":
                 torch.cuda.empty_cache()
@@ -205,6 +218,7 @@ class PagedLLMEngine:
         )
 
         self._decode_graphs: dict[int, _DecodeGraphEntry] = {}
+        self._sampling_decode_graphs: dict[int, _DecodeGraphEntry] = {}
         self._piecewise_workspace: _PiecewiseWorkspace | None = None
         self._piecewise_graphs: dict[int, _PiecewiseGraphEntry] = {}
         self._cuda_graph_pool = torch.cuda.graph_pool_handle() if self.use_cuda_graph else None
@@ -368,8 +382,11 @@ class PagedLLMEngine:
                 return b
         return None
 
-    def _get_or_capture_decode_graph(self, bucket_size: int) -> _DecodeGraphEntry:
-        cached = self._decode_graphs.get(bucket_size)
+    def _get_or_capture_decode_graph(
+        self, bucket_size: int, greedy_only: bool = True
+    ) -> _DecodeGraphEntry:
+        cache = self._decode_graphs if greedy_only else self._sampling_decode_graphs
+        cached = cache.get(bucket_size)
         if cached is not None:
             return cached
 
@@ -430,7 +447,32 @@ class PagedLLMEngine:
         torch.cuda.synchronize(self.device)
         with torch.cuda.stream(capture_stream):
             for _ in range(2):
-                logits_w = self.model.forward_paged(
+                if greedy_only:
+                    _ = self.model.forward_paged_argmax(
+                        input_ids=input_ids,
+                        position_ids=position_ids,
+                        paged_pool=self.kv_pool,
+                        batch_meta=meta,
+                        use_triton=self.use_triton,
+                        use_flash_decoding=self.use_flash_decoding,
+                    )
+                else:
+                    logits_w = self.model.forward_paged(
+                        input_ids=input_ids,
+                        position_ids=position_ids,
+                        paged_pool=self.kv_pool,
+                        batch_meta=meta,
+                        use_triton=self.use_triton,
+                        use_flash_decoding=self.use_flash_decoding,
+                    )
+                    _ = torch.argmax(logits_w, dim=-1)
+        capture_stream.synchronize()
+
+        graph = torch.cuda.CUDAGraph()
+        output_logits: torch.Tensor | None = None
+        with torch.cuda.graph(graph, pool=self._cuda_graph_pool, stream=capture_stream):
+            if greedy_only:
+                output_argmax = self.model.forward_paged_argmax(
                     input_ids=input_ids,
                     position_ids=position_ids,
                     paged_pool=self.kv_pool,
@@ -438,20 +480,16 @@ class PagedLLMEngine:
                     use_triton=self.use_triton,
                     use_flash_decoding=self.use_flash_decoding,
                 )
-                _ = torch.argmax(logits_w, dim=-1)
-        capture_stream.synchronize()
-
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, pool=self._cuda_graph_pool, stream=capture_stream):
-            output_logits = self.model.forward_paged(
-                input_ids=input_ids,
-                position_ids=position_ids,
-                paged_pool=self.kv_pool,
-                batch_meta=meta,
-                use_triton=self.use_triton,
-                use_flash_decoding=self.use_flash_decoding,
-            )
-            output_argmax = torch.argmax(output_logits, dim=-1)
+            else:
+                output_logits = self.model.forward_paged(
+                    input_ids=input_ids,
+                    position_ids=position_ids,
+                    paged_pool=self.kv_pool,
+                    batch_meta=meta,
+                    use_triton=self.use_triton,
+                    use_flash_decoding=self.use_flash_decoding,
+                )
+                output_argmax = torch.argmax(output_logits, dim=-1)
         capture_stream.synchronize()
 
         entry = _DecodeGraphEntry(
@@ -474,7 +512,7 @@ class PagedLLMEngine:
             output_argmax=output_argmax,
             prev_real_b=[bucket_size, bucket_size],
         )
-        self._decode_graphs[bucket_size] = entry
+        cache[bucket_size] = entry
         return entry
 
     def _run_decode_graph_fast(
@@ -483,14 +521,14 @@ class PagedLLMEngine:
         decode_chunks: list[ScheduledChunk],
         seed: int,
     ) -> tuple[list[int], list[GenerationRequest]]:
-        entry = self._get_or_capture_decode_graph(bucket_size)
+        all_greedy = all(c.request.sampling_params.temperature <= 0.0 for c in decode_chunks)
+        entry = self._get_or_capture_decode_graph(bucket_size, greedy_only=all_greedy)
         real_b = len(decode_chunks)
         bm = self.block_manager
 
         np_s = entry.np_scalars[0]
         np_bt = entry.np_block_tables[0]
         sampled_requests: list[GenerationRequest] = []
-        all_greedy = True
 
         for row, chunk in enumerate(decode_chunks):
             req = chunk.request
@@ -505,8 +543,6 @@ class PagedLLMEngine:
             block_ids = bm.get_block_ids(req.request_id)
             np_bt[row, : len(block_ids)] = block_ids
             sampled_requests.append(req)
-            if req.sampling_params.temperature > 0.0:
-                all_greedy = False
 
         prev_b = entry.prev_real_b[0]
         if real_b < prev_b:
@@ -528,6 +564,7 @@ class PagedLLMEngine:
         if all_greedy:
             next_tokens = entry.output_argmax[:real_b].tolist()
         else:
+            assert entry.output_logits is not None
             self._step_generator.manual_seed(seed)
             next_tokens = sample_tokens(
                 entry.output_logits[:real_b],
@@ -548,9 +585,7 @@ class PagedLLMEngine:
         if self._match_graph_bucket(len(decode_chunks)) is None:
             return False
         if not all(
-            c.will_sample
-            and c.request.sampling_params.temperature <= 0.0
-            and c.request.sampling_params.ignore_eos
+            c.will_sample and c.request.sampling_params.temperature <= 0.0
             for c in decode_chunks
         ):
             return False
@@ -715,15 +750,27 @@ class PagedLLMEngine:
             event=ev,
         )
 
-    def _drain_async_decode_step(self, in_flight: _AsyncDecodeInFlight) -> list[GenerationRequest]:
+    def _drain_async_decode_step(
+        self,
+        in_flight: _AsyncDecodeInFlight,
+        defer_free_ids: set[str] | None = None,
+    ) -> list[GenerationRequest]:
         in_flight.event.synchronize()
         next_tokens = self._async_np_tokens[in_flight.buf_idx][: in_flight.real_b].tolist()
-        finished = self._finalize_step(in_flight.sampled_requests, next_tokens)
+        now = time.perf_counter()
+        deferred_eos: list[GenerationRequest] = []
+        eos_id = self.config.eos_token_id
+        for req, tok in zip(in_flight.sampled_requests, next_tokens):
+            if req.append_output_token(tok, timestamp=now, eos_token_id=eos_id):
+                if defer_free_ids is not None and req.request_id in defer_free_ids:
+                    deferred_eos.append(req)
+                else:
+                    self.scheduler.finish_request(req)
         if self.block_manager.allocator.enable_prefix_caching:
             for req in in_flight.sampled_requests:
                 if not req.is_finished:
                     self.block_manager.sync_prefix_hashes(req.request_id, req.all_token_ids)
-        return finished
+        return deferred_eos
 
     def _match_piecewise_bucket(self, num_tokens: int) -> int | None:
         for b in self._piecewise_buckets:
@@ -1024,10 +1071,11 @@ class PagedLLMEngine:
 
         if n_samp == 0:
             return [], []
-        logits = self.model.compute_logits(ws.gpu_hidden[meta.sample_indices])
+        sampled_hidden = ws.gpu_hidden[meta.sample_indices]
         if all(t.request.sampling_params.temperature <= 0.0 for t in sample_targets):
-            next_tokens = torch.argmax(logits, dim=-1).tolist()
+            next_tokens = self.model.compute_argmax(sampled_hidden).tolist()
         else:
+            logits = self.model.compute_logits(sampled_hidden)
             self._step_generator.manual_seed(seed)
             next_tokens = sample_tokens(
                 logits,
@@ -1181,8 +1229,37 @@ class PagedLLMEngine:
                 next_plan = self._try_plan_next_async_decode(in_flight)
                 if next_plan:
                     new_in_flight = self._launch_async_decode_step(next_plan, prev_in_flight=in_flight)
-                    self._drain_async_decode_step(in_flight)
+                    defer_ids = {req.request_id for req, _ in next_plan}
+                    deferred_eos = self._drain_async_decode_step(in_flight, defer_free_ids=defer_ids)
                     util_samples.append(self.block_manager.memory_utilization())
+                    if deferred_eos:
+                        # Rare early EOS while speculative next step was already on GPU:
+                        # wait for GPU completion, free EOS blocks safely, commit non-EOS results.
+                        new_in_flight.event.synchronize()
+                        eos_id_set = {r.request_id for r in deferred_eos}
+                        for r in deferred_eos:
+                            self.scheduler.finish_request(r)
+                        spec_tokens = self._async_np_tokens[new_in_flight.buf_idx][
+                            : new_in_flight.real_b
+                        ].tolist()
+                        keep_reqs: list[GenerationRequest] = []
+                        keep_toks: list[int] = []
+                        for r, tok in zip(new_in_flight.sampled_requests, spec_tokens):
+                            if r.request_id not in eos_id_set:
+                                keep_reqs.append(r)
+                                keep_toks.append(tok)
+                        if keep_reqs:
+                            self._finalize_step(keep_reqs, keep_toks)
+                            if self.block_manager.allocator.enable_prefix_caching:
+                                for r in keep_reqs:
+                                    if not r.is_finished:
+                                        self.block_manager.sync_prefix_hashes(
+                                            r.request_id, r.all_token_ids
+                                        )
+                        util_samples.append(self.block_manager.memory_utilization())
+                        in_flight = None
+                        step_idx += 2
+                        continue
                     in_flight = new_in_flight
                     step_idx += 1
                     continue
@@ -1218,7 +1295,13 @@ class PagedLLMEngine:
         )
         avg_util = sum(util_samples) / len(util_samples) if util_samples else 0.0
 
-        if self.weight_quant == "int8" and self.use_triton:
+        if self.weight_quant == "int4_awq" and self.use_triton:
+            engine_name = (
+                "PagedTritonW4AWQKV8HadEngine"
+                if self.kv_quant == "int8_had"
+                else "PagedTritonW4AWQEngine"
+            )
+        elif self.weight_quant == "int8" and self.use_triton:
             engine_name = (
                 "PagedTritonW8KV8HadEngine"
                 if self.kv_quant == "int8_had"

@@ -13,6 +13,7 @@ from lite_paged_infer.engine.request import GenerationRequest, SamplingParams
 from lite_paged_infer.kernels import TRITON_AVAILABLE
 from lite_paged_infer.kv_cache.block_manager import BlockManager
 from lite_paged_infer.kv_cache.cache_pool import PagedBatchMetadata, PagedKVCachePool
+from lite_paged_infer.model.awq import DEFAULT_AWQ_CALIB_TEXTS
 from lite_paged_infer.model.hf_loader import load_hf_weights
 
 
@@ -145,11 +146,13 @@ def _eval_single_mode_ppl(
 def evaluate_autoregressive_ppl(
     model,
     token_stream: list[int],
+    model_dir: str,
+    tokenizer,
     seq_len: int = 256,
     prefix_warmup: int = 32,
     use_triton: bool = True,
 ) -> dict:
-    """Evaluate teacher-forced autoregressive PPL across FP16, INT8, INT8-Had KV and W8A16."""
+    """Evaluate teacher-forced autoregressive PPL across FP16, INT8/INT8-Had KV, W8A16, and W4-AWQ."""
     num_seqs = len(token_stream) // seq_len
     if num_seqs == 0:
         raise ValueError("token_stream shorter than seq_len")
@@ -161,7 +164,7 @@ def evaluate_autoregressive_ppl(
             model, token_stream, seq_len, prefix_warmup, kv_quant, use_triton
         )
 
-    # Also evaluate W8A16 per-channel weight quantization (folded before quantization for INT8-Had)
+    # Evaluate W8A16 per-channel weight quantization (folded before quantization for INT8-Had)
     model.prepare_hadamard_o_proj(True)
     model.quantize_weights_int8()
     results["w8a16"] = _eval_single_mode_ppl(
@@ -170,6 +173,20 @@ def evaluate_autoregressive_ppl(
     results["w8a16_had_kv"] = _eval_single_mode_ppl(
         model, token_stream, seq_len, prefix_warmup, "int8_had", use_triton
     )
+
+    # Evaluate True-Folded AWQ W4A16 on a fresh FP16 copy using strictly disjoint calibration texts
+    del model
+    torch.cuda.empty_cache()
+    model_awq = load_hf_weights(model_dir, device="cuda", dtype=torch.float16)
+    calib_tokens = [tokenizer.encode(t, add_special_tokens=False) for t in DEFAULT_AWQ_CALIB_TEXTS]
+    model_awq.quantize_weights_int4_awq(
+        calibration_token_ids=calib_tokens, group_size=32, quantize_lm_head=True
+    )
+    results["w4_awq"] = _eval_single_mode_ppl(
+        model_awq, token_stream, seq_len, prefix_warmup, "none", use_triton
+    )
+    del model_awq
+    torch.cuda.empty_cache()
 
     def _dist_metrics(ref_logits: list[torch.Tensor], cand_logits: list[torch.Tensor]) -> tuple[float, float]:
         cos_s: list[float] = []
@@ -185,8 +202,9 @@ def evaluate_autoregressive_ppl(
     had_cos, had_kl = _dist_metrics(results["none"]["_seq0_logits"], results["int8_had"]["_seq0_logits"])
     w8_cos, w8_kl = _dist_metrics(results["none"]["_seq0_logits"], results["w8a16"]["_seq0_logits"])
     w8h_cos, w8h_kl = _dist_metrics(results["none"]["_seq0_logits"], results["w8a16_had_kv"]["_seq0_logits"])
+    w4_cos, w4_kl = _dist_metrics(results["none"]["_seq0_logits"], results["w4_awq"]["_seq0_logits"])
 
-    for k in ("none", "int8", "int8_had", "w8a16", "w8a16_had_kv"):
+    for k in ("none", "int8", "int8_had", "w8a16", "w8a16_had_kv", "w4_awq"):
         results[k].pop("_seq0_logits")
 
     return {
@@ -195,6 +213,7 @@ def evaluate_autoregressive_ppl(
         "int8_had_kv": results["int8_had"],
         "w8a16": results["w8a16"],
         "w8a16_had_kv": results["w8a16_had_kv"],
+        "w4_awq": results["w4_awq"],
         "ppl_delta": round(results["int8"]["perplexity"] - results["none"]["perplexity"], 4),
         "ppl_relative_change_pct": round(
             (results["int8"]["perplexity"] / results["none"]["perplexity"] - 1.0) * 100.0, 3
@@ -219,6 +238,12 @@ def evaluate_autoregressive_ppl(
         ),
         "w8kv8had_mean_logit_cosine_similarity": w8h_cos,
         "w8kv8had_mean_kl_divergence": w8h_kl,
+        "w4awq_ppl_delta": round(results["w4_awq"]["perplexity"] - results["none"]["perplexity"], 4),
+        "w4awq_ppl_relative_change_pct": round(
+            (results["w4_awq"]["perplexity"] / results["none"]["perplexity"] - 1.0) * 100.0, 3
+        ),
+        "w4awq_mean_logit_cosine_similarity": w4_cos,
+        "w4awq_mean_kl_divergence": w4_kl,
     }
 
 
@@ -333,13 +358,21 @@ def plot_real_eval(payload: dict, out_path: Path) -> None:
     had_ppl = ppl["int8_had_kv"]["perplexity"]
     w8_ppl = ppl["w8a16"]["perplexity"]
     w8h_ppl = ppl["w8a16_had_kv"]["perplexity"]
+    w4_ppl = ppl["w4_awq"]["perplexity"]
 
-    ppls = [fp_ppl, w8_ppl, had_ppl, w8h_ppl, i8_ppl]
+    ppls = [fp_ppl, w8_ppl, had_ppl, w8h_ppl, w4_ppl, i8_ppl]
     bars1 = axes[0].bar(
-        ["FP16\n(Baseline)", "W8A16\n(INT8 Wt)", "INT8-Had\n(KV)", "W8A16+\nINT8-Had", "INT8\n(per-head KV)"],
+        [
+            "FP16\n(Base)",
+            "W8A16\n(INT8 Wt)",
+            "INT8-Had\n(KV)",
+            "W8A16+\nINT8-Had",
+            "W4-AWQ\n(INT4 Wt)",
+            "INT8\n(KV)",
+        ],
         ppls,
-        color=["#386cb0", "#e6ab02", "#1b9e77", "#66a61e", "#e7298a"],
-        width=0.56,
+        color=["#386cb0", "#e6ab02", "#1b9e77", "#66a61e", "#984ea3", "#e7298a"],
+        width=0.58,
         edgecolor="#222222",
         linewidth=0.7,
     )
@@ -348,7 +381,8 @@ def plot_real_eval(payload: dict, out_path: Path) -> None:
     axes[0].set_ylabel("Autoregressive Perplexity (Lower is Better)")
     axes[0].set_title(
         f"Real Qwen2.5-0.5B-Instruct ({payload['dataset']})\n"
-        f"W8A16={ppl['w8a16_ppl_delta']:+.2f} | INT8-Had={ppl['had_ppl_delta']:+.2f} | INT8={ppl['ppl_delta']:+.2f}"
+        f"W8={ppl['w8a16_ppl_delta']:+.2f} | Had={ppl['had_ppl_delta']:+.2f} | "
+        f"W4-AWQ={ppl['w4awq_ppl_delta']:+.2f} | INT8={ppl['ppl_delta']:+.2f}"
     )
     for bar, val in zip(bars1, ppls):
         axes[0].text(
@@ -419,7 +453,13 @@ def main() -> None:
         dataset_name, token_stream = _load_wikitext2_tokens(tok, target_tokens=2048)
         gen_res = evaluate_100_step_generation(model, tok, use_triton=use_triton)
         ppl_res = evaluate_autoregressive_ppl(
-            model, token_stream, seq_len=256, prefix_warmup=32, use_triton=use_triton
+            model,
+            token_stream,
+            model_dir=args.model_dir,
+            tokenizer=tok,
+            seq_len=256,
+            prefix_warmup=32,
+            use_triton=use_triton,
         )
 
         payload = {

@@ -8,6 +8,7 @@ import torch
 
 from lite_paged_infer.engine.paged_engine import PagedLLMEngine
 from lite_paged_infer.engine.request import GenerationRequest, SamplingParams
+from lite_paged_infer.model.awq import DEFAULT_AWQ_CALIB_TEXTS
 from lite_paged_infer.model.hf_loader import load_hf_weights
 
 
@@ -105,6 +106,36 @@ def main() -> None:
         for i in range(args.num_requests)
     ]
     m_w8_spec = eng_w8_spec.generate(reqs_w8_spec)
+    fp16_drafted, fp16_accepted = eng_spec.speculative_drafted, eng_spec.speculative_accepted
+    w8_drafted, w8_accepted = eng_w8_spec.speculative_drafted, eng_w8_spec.speculative_accepted
+
+    # Also test W4-AWQ + PromptLookup Speculative
+    del eng_w8_spec, model_w8, eng_base, eng_spec, model_fp16
+    torch.cuda.empty_cache()
+    model_w4 = load_hf_weights(args.model_dir, device="cuda", dtype=torch.float16)
+    calib_tokens = [tok.encode(t, add_special_tokens=False) for t in DEFAULT_AWQ_CALIB_TEXTS]
+    eng_w4_spec = PagedLLMEngine(
+        model_w4,
+        num_blocks=256,
+        block_size=16,
+        max_num_seqs=args.num_requests,
+        enable_prefix_caching=False,
+        weight_quant="int4_awq",
+        awq_group_size=32,
+        awq_calibration_tokens=calib_tokens,
+        speculative_draft_tokens=args.draft_len,
+        use_triton=True,
+        use_cuda_graph=True,
+    )
+    eng_w4_spec.generate(list(warm_req))
+    eng_w4_spec.warmup_cuda_graphs()
+    eng_w4_spec.speculative_drafted = 0
+    eng_w4_spec.speculative_accepted = 0
+    reqs_w4_spec = [
+        GenerationRequest(f"w4spec_{i}", list(prompts[i]), SamplingParams(max_new_tokens=args.max_new_tokens, ignore_eos=True))
+        for i in range(args.num_requests)
+    ]
+    m_w4_spec = eng_w4_spec.generate(reqs_w4_spec)
 
     payload = {
         "model": Path(args.model_dir).name,
@@ -123,18 +154,27 @@ def main() -> None:
             "tpot_p50_ms": round(m_spec.tpot_p50_ms, 2),
             "speedup_vs_base": round(m_spec.output_throughput_tok_s / m_base.output_throughput_tok_s, 2),
             "exact_sequence_matches": f"{exact_matches}/{args.num_requests}",
-            "speculative_drafted": eng_spec.speculative_drafted,
-            "speculative_accepted": eng_spec.speculative_accepted,
-            "acceptance_rate_pct": round(eng_spec.speculative_accepted / max(1, eng_spec.speculative_drafted) * 100.0, 2),
+            "speculative_drafted": fp16_drafted,
+            "speculative_accepted": fp16_accepted,
+            "acceptance_rate_pct": round(fp16_accepted / max(1, fp16_drafted) * 100.0, 2),
         },
         "w8a16_prompt_lookup": {
             "e2e_time_s": round(m_w8_spec.total_time_s, 4),
             "output_throughput_tok_s": round(m_w8_spec.output_throughput_tok_s, 2),
             "tpot_p50_ms": round(m_w8_spec.tpot_p50_ms, 2),
             "speedup_vs_base": round(m_w8_spec.output_throughput_tok_s / m_base.output_throughput_tok_s, 2),
-            "speculative_drafted": eng_w8_spec.speculative_drafted,
-            "speculative_accepted": eng_w8_spec.speculative_accepted,
-            "acceptance_rate_pct": round(eng_w8_spec.speculative_accepted / max(1, eng_w8_spec.speculative_drafted) * 100.0, 2),
+            "speculative_drafted": w8_drafted,
+            "speculative_accepted": w8_accepted,
+            "acceptance_rate_pct": round(w8_accepted / max(1, w8_drafted) * 100.0, 2),
+        },
+        "w4awq_prompt_lookup": {
+            "e2e_time_s": round(m_w4_spec.total_time_s, 4),
+            "output_throughput_tok_s": round(m_w4_spec.output_throughput_tok_s, 2),
+            "tpot_p50_ms": round(m_w4_spec.tpot_p50_ms, 2),
+            "speedup_vs_base": round(m_w4_spec.output_throughput_tok_s / m_base.output_throughput_tok_s, 2),
+            "speculative_drafted": eng_w4_spec.speculative_drafted,
+            "speculative_accepted": eng_w4_spec.speculative_accepted,
+            "acceptance_rate_pct": round(eng_w4_spec.speculative_accepted / max(1, eng_w4_spec.speculative_drafted) * 100.0, 2),
         },
     }
     out_dir = Path(__file__).resolve().parent / "results"

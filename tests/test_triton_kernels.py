@@ -15,7 +15,15 @@ from lite_paged_infer.kernels import (
     triton_rms_norm,
     triton_silu_and_mul,
     triton_w8a16_linear,
+    triton_w8a16_fused_gate_up_silu,
+    triton_lm_head_argmax,
     quantize_weight_int8_per_channel,
+    quantize_weight_int4_asym_coalesced,
+    dequantize_weight_int4_asym_coalesced,
+    triton_w4a16_embedding,
+    triton_w4a16_linear,
+    triton_w4a16_lm_head_argmax,
+    triton_w4a16_fused_gate_up_silu,
 )
 from lite_paged_infer.kv_cache.cache_pool import (
     _paged_decode_attention,
@@ -388,6 +396,187 @@ class TestTritonKernels(unittest.TestCase):
         self.assertEqual(eng_spec.block_manager.allocator.num_active_blocks, 0)
         for r_a, r_sp in zip(reqs_async, reqs_spec):
             self.assertEqual(r_a.output_token_ids, r_sp.output_token_ids)
+
+        # Verify EOS-safe async decode overlap when a request terminates early mid-decode!
+        eos_req_idx, eos_pos, eos_tok = 1, 0, reqs_sync[1].output_token_ids[0]
+        for r_idx, r_s in enumerate(reqs_sync):
+            seen: set[int] = set()
+            for pos_i, tok_v in enumerate(r_s.output_token_ids):
+                if pos_i >= 3 and tok_v not in seen:
+                    eos_req_idx, eos_pos, eos_tok = r_idx, pos_i, tok_v
+                    break
+                seen.add(tok_v)
+            if eos_pos >= 3:
+                break
+        cfg_eos = ModelConfig(
+            vocab_size=256,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            max_position_embeddings=256,
+            eos_token_id=eos_tok,
+        )
+        model_eos = DecoderCausalLM.from_random(cfg_eos, device="cuda", dtype=torch.float16, seed=101)
+        reqs_eos_async = [
+            GenerationRequest(rid, list(p), SamplingParams(max_new_tokens=n, ignore_eos=False))
+            for rid, p, n in specs
+        ]
+        eng_eos_async = PagedLLMEngine(
+            model_eos,
+            num_blocks=64,
+            block_size=16,
+            max_num_seqs=2,
+            enable_prefix_caching=True,
+            use_triton=True,
+            use_cuda_graph=True,
+        )
+        eng_eos_async.generate(reqs_eos_async)
+        self.assertEqual(eng_eos_async.block_manager.allocator.num_active_blocks, 0)
+        self.assertEqual(len(reqs_eos_async[eos_req_idx].output_token_ids), eos_pos + 1)
+
+        reqs_eos_sync = [
+            GenerationRequest(rid, list(p), SamplingParams(max_new_tokens=n, ignore_eos=False))
+            for rid, p, n in specs
+        ]
+        eng_eos_sync = PagedLLMEngine(
+            model_eos,
+            num_blocks=64,
+            block_size=16,
+            max_num_seqs=2,
+            enable_prefix_caching=True,
+            use_triton=True,
+            use_cuda_graph=True,
+        )
+        for req in reqs_eos_sync:
+            eng_eos_sync.scheduler.add_request(req)
+        s_i = 0
+        while eng_eos_sync.scheduler.has_unfinished_requests():
+            eng_eos_sync.step(seed=s_i)
+            s_i += 1
+        for r_a, r_s in zip(reqs_eos_async, reqs_eos_sync):
+            self.assertEqual(r_a.output_token_ids, r_s.output_token_ids)
+
+    def test_triton_lm_head_argmax_w8a16_splitk_and_w4a16_awq(self) -> None:
+        torch.manual_seed(29)
+        # 1. Fused FP16 & W8A16 LM-Head + Block-Argmax exact parity
+        w_lm = torch.randn(4096, 256, device="cuda", dtype=torch.float16) * 0.1
+        w_lm_q, w_lm_s = quantize_weight_int8_per_channel(w_lm)
+        w_lm_deq = w_lm_q.to(torch.float16) * w_lm_s[:, None]
+        for m_rows in (1, 6, 16):
+            x = torch.randn(m_rows, 256, device="cuda", dtype=torch.float16) * 0.2
+            ref_fp16 = torch.argmax(torch.nn.functional.linear(x, w_lm), dim=-1)
+            got_fp16 = triton_lm_head_argmax(x, w_lm)
+            self.assertTrue(torch.equal(ref_fp16, got_fp16))
+
+            ref_w8 = torch.argmax(torch.nn.functional.linear(x, w_lm_deq), dim=-1)
+            got_w8 = triton_lm_head_argmax(x, None, w8=w_lm_q, w8_scales=w_lm_s)
+            self.assertTrue(torch.equal(ref_w8, got_w8))
+
+        # 2. Fused W8A16 GateUp+SiLU & Split-K W8A16 (N=896, K=2048) parity
+        x_d = torch.randn(6, 256, device="cuda", dtype=torch.float16) * 0.2
+        w_gu = torch.randn(512, 256, device="cuda", dtype=torch.float16) * 0.1
+        gu_q, gu_s = quantize_weight_int8_per_channel(w_gu)
+        gu_ref = torch.nn.functional.linear(x_d, gu_q.to(torch.float16) * gu_s[:, None])
+        g_r, u_r = gu_ref.chunk(2, dim=-1)
+        act_ref = torch.nn.functional.silu(g_r) * u_r
+        act_tr = triton_w8a16_fused_gate_up_silu(x_d, gu_q, gu_s)
+        self.assertLess((act_tr - act_ref).abs().max().item(), 5e-3)
+
+        x_sk = torch.randn(6, 2048, device="cuda", dtype=torch.float16) * 0.1
+        w_sk = torch.randn(896, 2048, device="cuda", dtype=torch.float16) * 0.05
+        sk_q, sk_s = quantize_weight_int8_per_channel(w_sk)
+        out_sk_tr = triton_w8a16_linear(x_sk, sk_q, sk_s)
+        out_sk_ref = torch.nn.functional.linear(x_sk, sk_q.to(torch.float16) * sk_s[:, None])
+        self.assertLess((out_sk_tr - out_sk_ref).abs().max().item(), 5e-3)
+
+        # 3. Coalesced W4A16 linear (BK=128 + Split-K=4), embedding, LM-Head argmax & fused GateUp+SiLU
+        for m_rows in (6, 48):
+            x4 = torch.randn(m_rows, 256, device="cuda", dtype=torch.float16) * 0.2
+            p_gu, s_gu, m_gu, tk_gu = quantize_weight_int4_asym_coalesced(w_gu, group_size=32, tile_k=128)
+            w_gu_deq = dequantize_weight_int4_asym_coalesced(p_gu, s_gu, m_gu, group_size=32, tile_k=tk_gu)
+            lin_tr = triton_w4a16_linear(x4, p_gu, s_gu, m_gu, group_size=32, tile_k=tk_gu)
+            lin_ref = torch.nn.functional.linear(x4, w_gu_deq)
+            self.assertLess((lin_tr - lin_ref).abs().max().item(), 5e-3)
+
+            f_tr = triton_w4a16_fused_gate_up_silu(x4, p_gu, s_gu, m_gu, group_size=32, tile_k=tk_gu)
+            g4, u4 = lin_ref.chunk(2, dim=-1)
+            f_ref = torch.nn.functional.silu(g4) * u4
+            self.assertLess((f_tr - f_ref).abs().max().item(), 5e-3)
+
+        # W4A16 Split-K=4 decode path (N=896, K=2048)
+        p_sk4, s_sk4, m_sk4, tk_sk4 = quantize_weight_int4_asym_coalesced(w_sk, group_size=32, tile_k=128)
+        w_sk4_deq = dequantize_weight_int4_asym_coalesced(p_sk4, s_sk4, m_sk4, group_size=32, tile_k=tk_sk4)
+        out_sk4_tr = triton_w4a16_linear(x_sk, p_sk4, s_sk4, m_sk4, group_size=32, tile_k=tk_sk4)
+        out_sk4_ref = torch.nn.functional.linear(x_sk, w_sk4_deq)
+        self.assertLess((out_sk4_tr - out_sk4_ref).abs().max().item(), 5e-3)
+
+        # W4A16 LM-Head + Block-Argmax & Tied Embedding lookup
+        p_lm4, s_lm4, m_lm4, tk_lm4 = quantize_weight_int4_asym_coalesced(w_lm, group_size=32, tile_k=128)
+        w_lm4_deq = dequantize_weight_int4_asym_coalesced(p_lm4, s_lm4, m_lm4, group_size=32, tile_k=tk_lm4)
+        x_lm = torch.randn(6, 256, device="cuda", dtype=torch.float16) * 0.2
+        ref_lm4 = torch.argmax(torch.nn.functional.linear(x_lm, w_lm4_deq), dim=-1)
+        got_lm4 = triton_w4a16_lm_head_argmax(x_lm, p_lm4, s_lm4, m_lm4, group_size=32, tile_k=tk_lm4)
+        self.assertTrue(torch.equal(ref_lm4, got_lm4))
+
+        emb_ids = torch.tensor([0, 7, 1024, 4095], device="cuda", dtype=torch.long)
+        emb_got = triton_w4a16_embedding(emb_ids, p_lm4, s_lm4, m_lm4, group_size=32, tile_k=tk_lm4)
+        self.assertLess((emb_got - w_lm4_deq[emb_ids]).abs().max().item(), 1e-3)
+
+        # 4. E2E True-Folded AWQ W4A16 with Greedy-Native Full + Piecewise CUDA Graphs
+        cfg = ModelConfig(
+            vocab_size=256,
+            hidden_size=128,
+            intermediate_size=256,
+            num_hidden_layers=2,
+            num_attention_heads=8,
+            num_key_value_heads=2,
+            max_position_embeddings=256,
+        )
+        calib = [[1, 2, 3, 4, 5, 6, 7, 8], [10, 11, 12, 13, 14, 15]]
+        specs = [("q0", [1, 2, 3, 4, 5], 10), ("q1", [6, 7, 8, 9, 10, 11], 14)]
+
+        m_pt = DecoderCausalLM.from_random(cfg, device="cuda", dtype=torch.float16, seed=73)
+        reqs_pt = [
+            GenerationRequest(rid, list(p), SamplingParams(max_new_tokens=n, ignore_eos=True))
+            for rid, p, n in specs
+        ]
+        PagedLLMEngine(
+            m_pt,
+            num_blocks=64,
+            block_size=16,
+            max_num_seqs=2,
+            weight_quant="int4_awq",
+            awq_group_size=32,
+            awq_calibration_tokens=calib,
+            use_triton=False,
+        ).generate(reqs_pt)
+
+        m_tr = DecoderCausalLM.from_random(cfg, device="cuda", dtype=torch.float16, seed=73)
+        reqs_tr = [
+            GenerationRequest(rid, list(p), SamplingParams(max_new_tokens=n, ignore_eos=True))
+            for rid, p, n in specs
+        ]
+        eng_awq = PagedLLMEngine(
+            m_tr,
+            num_blocks=64,
+            block_size=16,
+            max_num_seqs=2,
+            weight_quant="int4_awq",
+            awq_group_size=32,
+            awq_calibration_tokens=calib,
+            use_triton=True,
+            use_cuda_graph=True,
+        )
+        metrics = eng_awq.generate(reqs_tr)
+        self.assertEqual(metrics.engine_name, "PagedTritonW4AWQEngine")
+        self.assertGreaterEqual(len(eng_awq._decode_graphs), 1)
+        for entry in eng_awq._decode_graphs.values():
+            self.assertIsNone(entry.output_logits)
+        self.assertEqual(eng_awq.block_manager.allocator.num_active_blocks, 0)
+        for r1, r2 in zip(reqs_pt, reqs_tr):
+            self.assertEqual(r1.output_token_ids, r2.output_token_ids)
 
 
 if __name__ == "__main__":

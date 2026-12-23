@@ -9,10 +9,14 @@ import torch.nn.functional as F
 
 from lite_paged_infer.kernels import (
     TRITON_AVAILABLE,
+    quantize_weight_int4_asym_coalesced,
     quantize_weight_int8_per_channel,
     triton_fused_qkv_rope_and_kv_write,
     triton_rms_norm,
     triton_silu_and_mul,
+    triton_w4a16_fused_gate_up_silu,
+    triton_w4a16_linear,
+    triton_w8a16_fused_gate_up_silu,
     triton_w8a16_linear,
 )
 from lite_paged_infer.kv_cache.cache_pool import get_hadamard_matrix, paged_attention_varlen
@@ -148,7 +152,7 @@ def apply_rotary_emb(
 
 
 class SwiGLU(nn.Module):
-    """SwiGLU Feed-Forward Network supporting packed single-GEMM + Triton SwiGLU & W8A16."""
+    """SwiGLU Feed-Forward Network supporting packed FP16, fused W8A16, and AWQ W4A16."""
 
     def __init__(self, hidden_size: int, intermediate_size: int) -> None:
         super().__init__()
@@ -160,6 +164,16 @@ class SwiGLU(nn.Module):
         self._gate_up_s: torch.Tensor | None = None
         self._down_w8: torch.Tensor | None = None
         self._down_s: torch.Tensor | None = None
+        self._gate_up_w4: torch.Tensor | None = None
+        self._gate_up_w4_s: torch.Tensor | None = None
+        self._gate_up_w4_m: torch.Tensor | None = None
+        self._gate_up_w4_gs: int = 32
+        self._gate_up_w4_tk: int = 128
+        self._down_w4: torch.Tensor | None = None
+        self._down_w4_s: torch.Tensor | None = None
+        self._down_w4_m: torch.Tensor | None = None
+        self._down_w4_gs: int = 32
+        self._down_w4_tk: int = 128
         self.register_load_state_dict_post_hook(self._invalidate_fused_weights)
 
     @staticmethod
@@ -169,9 +183,15 @@ class SwiGLU(nn.Module):
         module._gate_up_s = None
         module._down_w8 = None
         module._down_s = None
+        module._gate_up_w4 = None
+        module._gate_up_w4_s = None
+        module._gate_up_w4_m = None
+        module._down_w4 = None
+        module._down_w4_s = None
+        module._down_w4_m = None
 
     def pack_fused_weights(self) -> None:
-        if self._gate_up_w8 is not None:
+        if self._gate_up_w8 is not None or self._gate_up_w4 is not None:
             return
         w_g = self.gate_proj.weight.data
         w_u = self.up_proj.weight.data
@@ -203,19 +223,110 @@ class SwiGLU(nn.Module):
         self.up_proj.register_parameter("weight", None)
         self.down_proj.register_parameter("weight", None)
 
+    def quantize_weights_int4_awq(
+        self,
+        s_mlp: torch.Tensor | None = None,
+        s_down: torch.Tensor | None = None,
+        group_size: int = 32,
+    ) -> None:
+        """Apply foldable AWQ scales (if given) and pack MLP weights into coalesced W4A16."""
+        if self._gate_up_w4 is not None:
+            return
+        w_g = (
+            self.gate_proj.weight.data.to(torch.float32)
+            if self.gate_proj.weight is not None
+            else self._gate_up_weight[: self.gate_proj.out_features].to(torch.float32)
+        )
+        w_u = (
+            self.up_proj.weight.data.to(torch.float32)
+            if self.up_proj.weight is not None
+            else self._gate_up_weight[self.gate_proj.out_features :].to(torch.float32)
+        )
+        assert self.down_proj.weight is not None
+        w_d = self.down_proj.weight.data.to(torch.float32)
+        orig_dtype = self.down_proj.weight.dtype
+
+        if s_mlp is not None:
+            w_g = w_g * s_mlp[None, :]
+            w_u = w_u * s_mlp[None, :]
+        if s_down is not None:
+            w_u = w_u / s_down[:, None]
+            w_d = w_d * s_down[None, :]
+
+        gu_fused = torch.cat([w_g, w_u], dim=0).to(dtype=orig_dtype).contiguous()
+        w_d_typed = w_d.to(dtype=orig_dtype).contiguous()
+
+        (
+            self._gate_up_w4,
+            self._gate_up_w4_s,
+            self._gate_up_w4_m,
+            self._gate_up_w4_tk,
+        ) = quantize_weight_int4_asym_coalesced(gu_fused, group_size=group_size)
+        self._gate_up_w4_gs = group_size
+
+        (
+            self._down_w4,
+            self._down_w4_s,
+            self._down_w4_m,
+            self._down_w4_tk,
+        ) = quantize_weight_int4_asym_coalesced(w_d_typed, group_size=group_size)
+        self._down_w4_gs = group_size
+
+        self._gate_up_weight = None
+        self._gate_up_w8 = None
+        self._gate_up_s = None
+        self._down_w8 = None
+        self._down_s = None
+        self.gate_proj.register_parameter("weight", None)
+        self.up_proj.register_parameter("weight", None)
+        self.down_proj.register_parameter("weight", None)
+
     def forward(self, x: torch.Tensor, use_triton: bool = False) -> torch.Tensor:
-        if self._gate_up_w8 is not None or (
-            self._gate_up_weight is not None
-            and self._gate_up_weight.device == x.device
-            and self._gate_up_weight.dtype == x.dtype
-        ):
-            gu = _linear_op(x, self._gate_up_weight, None, self._gate_up_w8, self._gate_up_s)
+        if self._gate_up_w4 is not None:
+            assert (
+                self._gate_up_w4_s is not None
+                and self._gate_up_w4_m is not None
+                and self._down_w4 is not None
+                and self._down_w4_s is not None
+                and self._down_w4_m is not None
+            )
+            act = triton_w4a16_fused_gate_up_silu(
+                x,
+                self._gate_up_w4,
+                self._gate_up_w4_s,
+                self._gate_up_w4_m,
+                group_size=self._gate_up_w4_gs,
+                tile_k=self._gate_up_w4_tk,
+            )
+            return triton_w4a16_linear(
+                act,
+                self._down_w4,
+                self._down_w4_s,
+                self._down_w4_m,
+                group_size=self._down_w4_gs,
+                tile_k=self._down_w4_tk,
+            )
+        if self._gate_up_w8 is not None:
+            assert self._gate_up_s is not None and self._down_w8 is not None and self._down_s is not None
+            gu = triton_w8a16_linear(x, self._gate_up_w8, self._gate_up_s)
             if use_triton and TRITON_AVAILABLE and x.is_cuda:
                 act = triton_silu_and_mul(gu)
             else:
                 gate, up = gu.chunk(2, dim=-1)
                 act = F.silu(gate) * up
-            return _linear_op(act, self.down_proj.weight, None, self._down_w8, self._down_s)
+            return triton_w8a16_linear(act, self._down_w8, self._down_s)
+        if (
+            self._gate_up_weight is not None
+            and self._gate_up_weight.device == x.device
+            and self._gate_up_weight.dtype == x.dtype
+        ):
+            gu = F.linear(x, self._gate_up_weight)
+            if use_triton and TRITON_AVAILABLE and x.is_cuda:
+                act = triton_silu_and_mul(gu)
+            else:
+                gate, up = gu.chunk(2, dim=-1)
+                act = F.silu(gate) * up
+            return self.down_proj(act)
         return self.down_proj(F.silu(self.gate_proj(x)) * self.up_proj(x))
 
 

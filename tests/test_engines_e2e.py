@@ -177,6 +177,44 @@ class TestEnginesEndToEnd(unittest.TestCase):
         self.assertIsNotNone(next(model.parameters()))
         self.assertEqual(len(req_w8.output_token_ids), 8)
 
+    def test_cpu_int4_awq_calibration_folding_and_fallback(self) -> None:
+        from lite_paged_infer.kernels import (
+            dequantize_weight_int4_asym_coalesced,
+            quantize_weight_int4_asym_coalesced,
+        )
+
+        torch.manual_seed(7)
+        w = torch.randn(64, 128, dtype=torch.float32) * 0.1
+        packed, scales, mins, tk = quantize_weight_int4_asym_coalesced(w, group_size=32, tile_k=128)
+        self.assertEqual(packed.dtype, torch.uint8)
+        self.assertEqual(packed.shape, (64, 64))
+        w_deq = dequantize_weight_int4_asym_coalesced(packed, scales, mins, group_size=32, tile_k=tk)
+        self.assertLess((w - w_deq).norm().item() / w.norm().item(), 0.12)
+
+        cfg = ModelConfig.tiny_test()
+        model = DecoderCausalLM.from_random(cfg, device="cpu", dtype=torch.float32, seed=88)
+        calib_seqs = [[10, 11, 12, 13, 14, 15, 16, 17], [20, 21, 22, 23, 24, 25]]
+        req = GenerationRequest(
+            "awq0", [10, 11, 12, 13, 14], SamplingParams(max_new_tokens=10, ignore_eos=True)
+        )
+        eng = PagedLLMEngine(
+            model,
+            num_blocks=32,
+            block_size=4,
+            weight_quant="int4_awq",
+            awq_group_size=32,
+            awq_calibration_tokens=calib_seqs,
+            enable_prefix_caching=False,
+        )
+        eng.generate([req])
+        self.assertEqual(model.weight_quant, "int4_awq")
+        self.assertIsNone(model.lm_head.weight)
+        self.assertIsNone(model.model.embed_tokens.weight)
+        self.assertIsNotNone(model.model.layers[0].mlp._gate_up_w4)
+        self.assertIsNone(model.model.layers[0].mlp.gate_proj.weight)
+        self.assertEqual(len(req.output_token_ids), 10)
+        self.assertEqual(eng.block_manager.allocator.num_active_blocks, 0)
+
 
 if __name__ == "__main__":
     unittest.main()
