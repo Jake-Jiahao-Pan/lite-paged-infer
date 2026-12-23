@@ -8,7 +8,7 @@ import time
 from typing import Any, Protocol
 import uuid
 
-from lite_paged_infer.engine.paged_engine import PagedLLMEngine
+from lite_paged_infer.engine.paged_engine import PagedLLMEngine, _AsyncDecodeInFlight
 from lite_paged_infer.engine.request import GenerationRequest, RequestStatus, SamplingParams
 
 
@@ -67,6 +67,8 @@ class AsyncContinuousServingEngine:
         self.model_name = model_name
         self._inbox: asyncio.Queue[_ActiveStream] = asyncio.Queue()
         self._active: dict[str, _ActiveStream] = {}
+        self._in_flight: _AsyncDecodeInFlight | None = None
+        self._deferred_cancels: dict[str, GenerationRequest] = {}
         self._has_work = asyncio.Event()
         self._stop_event = asyncio.Event()
         self._loop_task: asyncio.Task[None] | None = None
@@ -88,8 +90,30 @@ class AsyncContinuousServingEngine:
             except asyncio.CancelledError:
                 pass
             self._loop_task = None
+        if self._in_flight is not None:
+            self._in_flight.event.synchronize()
+            self._in_flight = None
+        self._flush_deferred_cancels()
         for req_id in list(self._active.keys()):
             self.cancel_request(req_id)
+
+    def _free_cancelled_request(self, req: GenerationRequest) -> None:
+        sched = self.engine.scheduler
+        if req in sched.running:
+            sched.running.remove(req)
+        try:
+            sched.waiting.remove(req)
+        except ValueError:
+            pass
+        self.engine.block_manager.free_sequence(req.request_id)
+        req.status = RequestStatus.FINISHED
+
+    def _flush_deferred_cancels(self) -> None:
+        if not self._deferred_cancels:
+            return
+        for req in list(self._deferred_cancels.values()):
+            self._free_cancelled_request(req)
+        self._deferred_cancels.clear()
 
     def submit(
         self,
@@ -121,15 +145,12 @@ class AsyncContinuousServingEngine:
             return
         stream.cancelled = True
         req = stream.request
-        sched = self.engine.scheduler
-        if req in sched.running:
-            sched.running.remove(req)
-        try:
-            sched.waiting.remove(req)
-        except ValueError:
-            pass
-        self.engine.block_manager.free_sequence(request_id)
-        req.status = RequestStatus.FINISHED
+        if self._in_flight is not None and any(
+            r.request_id == request_id for r in self._in_flight.sampled_requests
+        ):
+            self._deferred_cancels[request_id] = req
+            return
+        self._free_cancelled_request(req)
 
     def health_snapshot(self) -> dict[str, Any]:
         allocator = self.engine.block_manager.allocator
@@ -161,9 +182,12 @@ class AsyncContinuousServingEngine:
             self._active[stream.request.request_id] = stream
             self.engine.scheduler.add_request(stream.request)
 
-    def _emit_progress(self) -> None:
+    def _emit_progress(
+        self, defer_free_ids: set[str] | None = None
+    ) -> list[GenerationRequest]:
         eos_id = self.engine.config.eos_token_id
         completed_ids: list[str] = []
+        deferred_stops: list[GenerationRequest] = []
 
         for req_id, stream in list(self._active.items()):
             req = stream.request
@@ -186,7 +210,10 @@ class AsyncContinuousServingEngine:
             if hit_stop and not req.is_finished:
                 req.status = RequestStatus.FINISHED
                 req.finish_time = time.perf_counter()
-                self.engine.scheduler.finish_request(req)
+                if defer_free_ids is not None and req_id in defer_free_ids:
+                    deferred_stops.append(req)
+                else:
+                    self.engine.scheduler.finish_request(req)
 
             # Hold back any trailing suffix that is a proper prefix of a stop string so partial
             # stop markers never leak into SSE chunks before we know whether the stop completes.
@@ -241,10 +268,72 @@ class AsyncContinuousServingEngine:
 
         for req_id in completed_ids:
             self._active.pop(req_id, None)
+        return deferred_stops
 
     async def _driver_loop(self) -> None:
         while not self._stop_event.is_set():
             self._drain_inbox()
+            if self._in_flight is not None:
+                in_flight = self._in_flight
+                can_overlap = self._inbox.empty() and not self._deferred_cancels
+                next_plan = (
+                    self.engine._try_plan_next_async_decode(in_flight)
+                    if can_overlap
+                    else None
+                )
+                if next_plan:
+                    new_in_flight = self.engine._launch_async_decode_step(
+                        next_plan, prev_in_flight=in_flight
+                    )
+                    self._in_flight = new_in_flight
+                    defer_ids = {req.request_id for req, _ in next_plan}
+                    deferred_eos = self.engine._drain_async_decode_step(
+                        in_flight, defer_free_ids=defer_ids
+                    )
+                    deferred_stops = self._emit_progress(defer_free_ids=defer_ids)
+                    deferred_all = {r.request_id: r for r in deferred_eos + deferred_stops}
+                    if deferred_all:
+                        new_in_flight.event.synchronize()
+                        for r in deferred_all.values():
+                            self.engine.scheduler.finish_request(r)
+                        spec_tokens = self.engine._async_np_tokens[new_in_flight.buf_idx][
+                            : new_in_flight.real_b
+                        ].tolist()
+                        keep_reqs: list[GenerationRequest] = []
+                        keep_toks: list[int] = []
+                        for r, tok in zip(new_in_flight.sampled_requests, spec_tokens):
+                            if (
+                                r.request_id not in deferred_all
+                                and r.request_id not in self._deferred_cancels
+                            ):
+                                keep_reqs.append(r)
+                                keep_toks.append(tok)
+                        if keep_reqs:
+                            self.engine._finalize_step(keep_reqs, keep_toks)
+                            if self.engine.block_manager.allocator.enable_prefix_caching:
+                                for r in keep_reqs:
+                                    if not r.is_finished:
+                                        self.engine.block_manager.sync_prefix_hashes(
+                                            r.request_id, r.all_token_ids
+                                        )
+                        self._in_flight = None
+                        self._flush_deferred_cancels()
+                        self._emit_progress()
+                        self._step_idx += 2
+                        await asyncio.sleep(0)
+                        continue
+                    self._step_idx += 1
+                    # Yield while new_in_flight runs on GPU so HTTP/SSE I/O overlaps with decode.
+                    await asyncio.sleep(0)
+                    continue
+
+                self.engine._drain_async_decode_step(in_flight)
+                self._in_flight = None
+                self._flush_deferred_cancels()
+                self._emit_progress()
+                await asyncio.sleep(0)
+                continue
+
             if not self.engine.scheduler.has_unfinished_requests():
                 self._has_work.clear()
                 self._drain_inbox()
@@ -252,7 +341,17 @@ class AsyncContinuousServingEngine:
                     await self._has_work.wait()
                     continue
 
-            self.engine.step(seed=self._step_idx)
+            sched_out = self.engine.scheduler.schedule()
+            if sched_out.is_empty:
+                await asyncio.sleep(0)
+                continue
+            if self.engine._can_launch_async_decode(sched_out):
+                self._in_flight = self.engine._launch_async_decode_step_from_sched(sched_out)
+                self._step_idx += 1
+                await asyncio.sleep(0)
+                continue
+
+            self.engine._execute_scheduled_step(sched_out, seed=self._step_idx)
             self._step_idx += 1
             self._emit_progress()
             # Yield control so incoming HTTP requests join the next batch and SSE frames flush.

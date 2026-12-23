@@ -397,7 +397,7 @@ class TestTritonKernels(unittest.TestCase):
         for r_a, r_sp in zip(reqs_async, reqs_spec):
             self.assertEqual(r_a.output_token_ids, r_sp.output_token_ids)
 
-        # Verify EOS-safe async decode overlap when a request terminates early mid-decode!
+        # Verify async decode overlap when a request hits EOS mid-decode.
         eos_req_idx, eos_pos, eos_tok = 1, 0, reqs_sync[1].output_token_ids[0]
         for r_idx, r_s in enumerate(reqs_sync):
             seen: set[int] = set()
@@ -524,7 +524,7 @@ class TestTritonKernels(unittest.TestCase):
         emb_got = triton_w4a16_embedding(emb_ids, p_lm4, s_lm4, m_lm4, group_size=32, tile_k=tk_lm4)
         self.assertLess((emb_got - w_lm4_deq[emb_ids]).abs().max().item(), 1e-3)
 
-        # 4. E2E True-Folded AWQ W4A16 with Greedy-Native Full + Piecewise CUDA Graphs
+        # 4. End-to-end AWQ W4A16 with full and piecewise CUDA graphs
         cfg = ModelConfig(
             vocab_size=256,
             hidden_size=128,
@@ -586,64 +586,93 @@ class TestTritonKernels(unittest.TestCase):
             dequantize_weight_int4_asym_coalesced,
             quantize_weight_int4_asym_coalesced,
             quantize_weight_int8_per_channel,
+            triton_fp16_fused_gate_up_silu,
             triton_fp16_linear_add_rmsnorm,
             triton_fp16_linear_evict,
             triton_fused_add_rms_norm,
+            triton_w4a16_fused_gate_up_silu,
             triton_w4a16_linear,
             triton_w4a16_linear_add_rmsnorm,
+            triton_w8a16_fused_gate_up_silu,
             triton_w8a16_linear,
             triton_w8a16_linear_add_rmsnorm,
         )
 
         torch.manual_seed(2026)
-        # 1. FP16 evict_first wide-N decode (e.g. Gate+Up)
-        x_gu = torch.randn(6, 256, device="cuda", dtype=torch.float16) * 0.2
+        # 1. FP16 evict_first + fused FP16/W8/W4 Gate+Up+SiLU across M=6 and M=32
+        x_gu6 = torch.randn(6, 256, device="cuda", dtype=torch.float16) * 0.2
         w_gu = torch.randn(4096, 256, device="cuda", dtype=torch.float16) * 0.05
-        out_evict = triton_fp16_linear_evict(x_gu, w_gu)
-        out_ref = torch.nn.functional.linear(x_gu, w_gu)
+        out_evict = triton_fp16_linear_evict(x_gu6, w_gu)
+        out_ref = torch.nn.functional.linear(x_gu6, w_gu)
         self.assertLess((out_evict - out_ref).abs().max().item(), 5e-3)
 
-        # 2. Fused Split-K + in-place Add + RMSNorm across FP16, W8A16, and W4A16
-        for k_dim in (896, 2048):
-            x = torch.randn(6, k_dim, device="cuda", dtype=torch.float16) * 0.15
-            w = torch.randn(896, k_dim, device="cuda", dtype=torch.float16) * 0.04
-            res0 = torch.randn(6, 896, device="cuda", dtype=torch.float16) * 0.2
-            wn = torch.ones(896, device="cuda", dtype=torch.float16)
+        g_ref, u_ref = out_ref.chunk(2, dim=-1)
+        act_fp_ref = torch.nn.functional.silu(g_ref) * u_ref
+        act_fp = triton_fp16_fused_gate_up_silu(x_gu6, w_gu)
+        self.assertLess((act_fp - act_fp_ref).abs().max().item(), 5e-3)
 
-            # FP16 SK2/SK4 + Add+RMSNorm
-            res_fp = res0.clone()
-            norm_fp, res_fp_out = triton_fp16_linear_add_rmsnorm(x, w, res_fp, wn, eps=1e-6)
-            norm_ref, res_ref = triton_fused_add_rms_norm(
-                torch.nn.functional.linear(x, w), res0.clone(), wn, eps=1e-6
-            )
-            self.assertLess((res_fp_out - res_ref).abs().max().item(), 5e-3)
-            self.assertLess((norm_fp - norm_ref).abs().max().item(), 5e-3)
+        w8_gu, s8_gu = quantize_weight_int8_per_channel(w_gu)
+        w8_gu_deq = w8_gu.to(torch.float16) * s8_gu[:, None]
+        for m_rows in (6, 32):
+            xm = torch.randn(m_rows, 256, device="cuda", dtype=torch.float16) * 0.2
+            g8_r, u8_r = torch.nn.functional.linear(xm, w8_gu_deq).chunk(2, dim=-1)
+            act_w8 = triton_w8a16_fused_gate_up_silu(xm, w8_gu, s8_gu)
+            self.assertLess((act_w8 - (torch.nn.functional.silu(g8_r) * u8_r)).abs().max().item(), 5e-3)
+            for gs in (32, 64):
+                p4_g, s4_g, m4_g, tk4_g = quantize_weight_int4_asym_coalesced(
+                    w_gu, group_size=gs, tile_k=128
+                )
+                w4_g_deq = dequantize_weight_int4_asym_coalesced(
+                    p4_g, s4_g, m4_g, group_size=gs, tile_k=tk4_g
+                )
+                g4_r, u4_r = torch.nn.functional.linear(xm, w4_g_deq).chunk(2, dim=-1)
+                act_w4 = triton_w4a16_fused_gate_up_silu(
+                    xm, p4_g, s4_g, m4_g, group_size=gs, tile_k=tk4_g
+                )
+                self.assertLess((act_w4 - (torch.nn.functional.silu(g4_r) * u4_r)).abs().max().item(), 5e-3)
 
-            # W8A16 SK2/SK4 + Add+RMSNorm + standalone Split-K linear
-            w8, s8 = quantize_weight_int8_per_channel(w)
-            w8_deq = w8.to(torch.float16) * s8[:, None]
-            lin_w8 = triton_w8a16_linear(x, w8, s8)
-            self.assertLess((lin_w8 - torch.nn.functional.linear(x, w8_deq)).abs().max().item(), 5e-3)
-            res_w8 = res0.clone()
-            norm_w8, res_w8_out = triton_w8a16_linear_add_rmsnorm(x, w8, s8, res_w8, wn, eps=1e-6)
-            norm_w8_ref, res_w8_ref = triton_fused_add_rms_norm(
-                torch.nn.functional.linear(x, w8_deq), res0.clone(), wn, eps=1e-6
-            )
-            self.assertLess((res_w8_out - res_w8_ref).abs().max().item(), 5e-3)
-            self.assertLess((norm_w8 - norm_w8_ref).abs().max().item(), 5e-3)
+        # 2. Fused Split-K + in-place Add + RMSNorm across FP16, W8A16, and W4A16 (M=6 & M=32)
+        for m_rows in (6, 32):
+            for k_dim in (896, 2048):
+                x = torch.randn(m_rows, k_dim, device="cuda", dtype=torch.float16) * 0.15
+                w = torch.randn(896, k_dim, device="cuda", dtype=torch.float16) * 0.04
+                res0 = torch.randn(m_rows, 896, device="cuda", dtype=torch.float16) * 0.2
+                wn = torch.ones(896, device="cuda", dtype=torch.float16)
 
-            # W4A16 SK4 + Add+RMSNorm (k_dim=2048 triggers SK4; k_dim=896 exercises fallback)
-            p4, s4, m4, tk4 = quantize_weight_int4_asym_coalesced(w, group_size=32, tile_k=128)
-            w4_deq = dequantize_weight_int4_asym_coalesced(p4, s4, m4, group_size=32, tile_k=tk4)
-            res_w4 = res0.clone()
-            norm_w4, res_w4_out = triton_w4a16_linear_add_rmsnorm(
-                x, p4, s4, m4, res_w4, wn, eps=1e-6, group_size=32, tile_k=tk4
-            )
-            norm_w4_ref, res_w4_ref = triton_fused_add_rms_norm(
-                torch.nn.functional.linear(x, w4_deq), res0.clone(), wn, eps=1e-6
-            )
-            self.assertLess((res_w4_out - res_w4_ref).abs().max().item(), 5e-3)
-            self.assertLess((norm_w4 - norm_w4_ref).abs().max().item(), 5e-3)
+                # FP16 SK2/SK4 + Add+RMSNorm
+                res_fp = res0.clone()
+                norm_fp, res_fp_out = triton_fp16_linear_add_rmsnorm(x, w, res_fp, wn, eps=1e-6)
+                norm_ref, res_ref = triton_fused_add_rms_norm(
+                    torch.nn.functional.linear(x, w), res0.clone(), wn, eps=1e-6
+                )
+                self.assertLess((res_fp_out - res_ref).abs().max().item(), 5e-3)
+                self.assertLess((norm_fp - norm_ref).abs().max().item(), 5e-3)
+
+                # W8A16 SK2/SK4 + Add+RMSNorm + standalone Split-K linear
+                w8, s8 = quantize_weight_int8_per_channel(w)
+                w8_deq = w8.to(torch.float16) * s8[:, None]
+                lin_w8 = triton_w8a16_linear(x, w8, s8)
+                self.assertLess((lin_w8 - torch.nn.functional.linear(x, w8_deq)).abs().max().item(), 5e-3)
+                res_w8 = res0.clone()
+                norm_w8, res_w8_out = triton_w8a16_linear_add_rmsnorm(x, w8, s8, res_w8, wn, eps=1e-6)
+                norm_w8_ref, res_w8_ref = triton_fused_add_rms_norm(
+                    torch.nn.functional.linear(x, w8_deq), res0.clone(), wn, eps=1e-6
+                )
+                self.assertLess((res_w8_out - res_w8_ref).abs().max().item(), 5e-3)
+                self.assertLess((norm_w8 - norm_w8_ref).abs().max().item(), 5e-3)
+
+                # W4A16 SK4 + Add+RMSNorm (k_dim=2048 triggers SK4; k_dim=896 exercises fallback)
+                p4, s4, m4, tk4 = quantize_weight_int4_asym_coalesced(w, group_size=32, tile_k=128)
+                w4_deq = dequantize_weight_int4_asym_coalesced(p4, s4, m4, group_size=32, tile_k=tk4)
+                res_w4 = res0.clone()
+                norm_w4, res_w4_out = triton_w4a16_linear_add_rmsnorm(
+                    x, p4, s4, m4, res_w4, wn, eps=1e-6, group_size=32, tile_k=tk4
+                )
+                norm_w4_ref, res_w4_ref = triton_fused_add_rms_norm(
+                    torch.nn.functional.linear(x, w4_deq), res0.clone(), wn, eps=1e-6
+                )
+                self.assertLess((res_w4_out - res_w4_ref).abs().max().item(), 5e-3)
+                self.assertLess((norm_w4 - norm_w4_ref).abs().max().item(), 5e-3)
 
         # 3. W4A16 BM=64 prefill path (M=96 >= 64)
         x_pf = torch.randn(96, 256, device="cuda", dtype=torch.float16) * 0.15

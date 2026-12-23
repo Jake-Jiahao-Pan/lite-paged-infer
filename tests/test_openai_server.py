@@ -7,6 +7,7 @@ import unittest
 import torch
 
 from lite_paged_infer.engine.paged_engine import PagedLLMEngine
+from lite_paged_infer.kernels import TRITON_AVAILABLE
 from lite_paged_infer.model.config import ModelConfig
 from lite_paged_infer.model.llama import DecoderCausalLM
 from lite_paged_infer.server import AsyncContinuousServingEngine, OpenAIHTTPServer
@@ -222,6 +223,110 @@ class TestOpenAIServer(unittest.TestCase):
                     streamed_text = "".join(p["choices"][0]["delta"].get("content", "") for p in parsed)
                     self.assertEqual(streamed_text, full_text[: full_text.find(stop_tok)])
                     self.assertEqual(engine.block_manager.memory_utilization(), 0.0)
+
+        asyncio.run(_run())
+
+    @unittest.skipUnless(torch.cuda.is_available() and TRITON_AVAILABLE, "Requires CUDA and Triton")
+    def test_cuda_graph_async_overlap_sse_and_stop(self) -> None:
+        async def _run() -> None:
+            cfg = ModelConfig(
+                vocab_size=128,
+                hidden_size=128,
+                intermediate_size=256,
+                num_hidden_layers=2,
+                num_attention_heads=8,
+                num_key_value_heads=2,
+                max_position_embeddings=256,
+                eos_token_id=2,
+            )
+            tok = _CharByteTokenizer()
+            model_ref = DecoderCausalLM.from_random(cfg, device="cuda", dtype=torch.float16, seed=31)
+            model_g = DecoderCausalLM.from_random(cfg, device="cuda", dtype=torch.float16, seed=31)
+
+            with (
+                PagedLLMEngine(
+                    model_ref,
+                    num_blocks=64,
+                    block_size=16,
+                    max_num_seqs=4,
+                    use_triton=True,
+                    use_cuda_graph=False,
+                ) as eng_ref,
+                PagedLLMEngine(
+                    model_g,
+                    num_blocks=64,
+                    block_size=16,
+                    max_num_seqs=4,
+                    use_triton=True,
+                    use_cuda_graph=True,
+                ) as eng_g,
+            ):
+                eng_g.warmup_cuda_graphs()
+                srv_ref = AsyncContinuousServingEngine(eng_ref, tok, model_name="cuda-ref")
+                srv_g = AsyncContinuousServingEngine(eng_g, tok, model_name="cuda-graph")
+                async with (
+                    OpenAIHTTPServer(srv_ref, host="127.0.0.1", port=0) as s_ref,
+                    OpenAIHTTPServer(srv_g, host="127.0.0.1", port=0) as s_g,
+                ):
+                    prompts = [
+                        "Async CUDA graph serving test request zero",
+                        "Async CUDA graph serving test request one",
+                        "Async CUDA graph serving test request two",
+                    ]
+                    r_ref = await asyncio.gather(
+                        *[
+                            _http_request(
+                                "127.0.0.1",
+                                s_ref.bound_port,
+                                "POST",
+                                "/v1/completions",
+                                {"prompt": p, "max_tokens": 12, "temperature": 0.0, "ignore_eos": True},
+                            )
+                            for p in prompts
+                        ]
+                    )
+                    r_g = await asyncio.gather(
+                        *[
+                            _http_request(
+                                "127.0.0.1",
+                                s_g.bound_port,
+                                "POST",
+                                "/v1/completions",
+                                {"prompt": p, "max_tokens": 12, "temperature": 0.0, "ignore_eos": True},
+                            )
+                            for p in prompts
+                        ]
+                    )
+                    texts_ref = [json.loads(b.decode())["choices"][0]["text"] for _, _, b in r_ref]
+                    texts_g = [json.loads(b.decode())["choices"][0]["text"] for _, _, b in r_g]
+                    self.assertEqual(texts_g, texts_ref)
+
+                    # Exercise deferred stop-string termination while async decode is overlapped
+                    stop_tok = texts_g[0][4:6]
+                    st, _, raw_sse = await _http_request(
+                        "127.0.0.1",
+                        s_g.bound_port,
+                        "POST",
+                        "/v1/completions",
+                        {
+                            "prompt": prompts[0],
+                            "max_tokens": 12,
+                            "temperature": 0.0,
+                            "ignore_eos": True,
+                            "stop": stop_tok,
+                            "stream": True,
+                        },
+                    )
+                    self.assertEqual(st, 200)
+                    frames = [
+                        ln[len("data: ") :]
+                        for ln in raw_sse.decode("utf-8").splitlines()
+                        if ln.startswith("data: ")
+                    ]
+                    self.assertEqual(frames[-1], "[DONE]")
+                    streamed = "".join(json.loads(f)["choices"][0]["text"] for f in frames[:-1])
+                    self.assertEqual(streamed, texts_g[0][: texts_g[0].find(stop_tok)])
+                    self.assertEqual(eng_g.block_manager.memory_utilization(), 0.0)
 
         asyncio.run(_run())
 

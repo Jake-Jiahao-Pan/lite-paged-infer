@@ -384,19 +384,19 @@ class DecoderModel(nn.Module):
         """Piecewise CUDA Graph mid segment: Layer i post-attn + Layer i+1 pre-attn."""
         cur = self.layers[layer_idx]
         nxt = self.layers[layer_idx + 1]
-        attn_proj = cur.self_attn.project_o(attn_out, use_had_folded=had_folded)
-        mlp_in, _ = triton_fused_add_rms_norm_inplace(
-            attn_proj,
+        mlp_in, _ = cur.self_attn.project_o_with_add_norm(
+            attn_out,
             residual,
             cur.post_attention_layernorm.weight,
             cur.post_attention_layernorm.eps,
+            use_had_folded=had_folded,
         )
-        mlp_out = cur.mlp(mlp_in, use_triton=True)
-        nxt_normed, _ = triton_fused_add_rms_norm_inplace(
-            mlp_out,
+        nxt_normed, _ = cur.mlp.forward_with_add_norm(
+            mlp_in,
             residual,
             nxt.input_layernorm.weight,
             nxt.input_layernorm.eps,
+            use_triton=True,
         )
         nxt.self_attn.project_qkv_rope_write_triton(
             nxt_normed, cos, sin, paged_pool, slot_mapping, out_q=out_q
@@ -411,19 +411,19 @@ class DecoderModel(nn.Module):
     ) -> None:
         """Piecewise CUDA Graph tail segment: Final layer post-attn + final RMSNorm."""
         last = self.layers[-1]
-        attn_proj = last.self_attn.project_o(attn_out, use_had_folded=had_folded)
-        mlp_in, _ = triton_fused_add_rms_norm_inplace(
-            attn_proj,
+        mlp_in, _ = last.self_attn.project_o_with_add_norm(
+            attn_out,
             residual,
             last.post_attention_layernorm.weight,
             last.post_attention_layernorm.eps,
+            use_had_folded=had_folded,
         )
-        mlp_out = last.mlp(mlp_in, use_triton=True)
-        final_normed, _ = triton_fused_add_rms_norm_inplace(
-            mlp_out,
+        final_normed, _ = last.mlp.forward_with_add_norm(
+            mlp_in,
             residual,
             self.norm.weight,
             self.norm.eps,
+            use_triton=True,
         )
         out_hidden.copy_(final_normed)
 
@@ -488,7 +488,7 @@ class DecoderCausalLM(nn.Module):
         group_size: int = 32,
         quantize_lm_head: bool = True,
     ) -> None:
-        """Apply True-Folded AWQ W4A16 on MLP (+ optional tied LM head) and W8A16 on Attn."""
+        """Apply folded AWQ W4A16 on MLP (+ optional tied LM head) and W8A16 on attention."""
         if self.weight_quant == "int4_awq":
             return
         if self.weight_quant != "none":

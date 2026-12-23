@@ -1,105 +1,110 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 448" width="980" height="448">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 420" width="980" height="420">
   <defs>
-    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+    <marker id="arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
       <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#475569"/>
     </marker>
-    <marker id="arrow-green" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
-      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#059669"/>
+    <marker id="arrow-teal" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 10 5 L 0 8.5 z" fill="#0d9488"/>
     </marker>
     <style>
-      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 15.5px; font-weight: 700; fill: #0f172a; }
+      .title { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 15px; font-weight: 700; fill: #0f172a; }
       .sub { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 12px; font-weight: 600; fill: #1e293b; }
-      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.8px; fill: #334155; }
-      .label { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.8px; fill: #334155; }
-      .badge { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 9.8px; font-weight: 700; fill: #ffffff; }
+      .mono { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; font-size: 10.6px; fill: #334155; }
+      .label { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 10.6px; fill: #475569; }
+      .tag { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; font-size: 9.5px; font-weight: 600; fill: #ffffff; }
     </style>
   </defs>
 
-  <rect x="0" y="0" width="980" height="448" rx="12" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.5"/>
-  <text x="24" y="30" class="title">lite-paged-infer: EOS-Safe Async Overlap + W4-AWQ / W8A16 / Fused Argmax Triton + CUDA Graphs</text>
+  <rect x="0" y="0" width="980" height="420" rx="10" fill="#ffffff" stroke="#cbd5e1" stroke-width="1.4"/>
+  <text x="24" y="30" class="title">lite-paged-infer Architecture</text>
+  <text x="240" y="30" class="label">Serving, scheduling, paged KV management, and Triton/CUDA Graph execution</text>
   <line x1="20" y1="44" x2="960" y2="44" stroke="#e2e8f0" stroke-width="1"/>
 
-  <!-- Column 1: Scheduler & Memory Manager -->
-  <rect x="24" y="64" width="236" height="126" rx="8" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.5"/>
-  <text x="38" y="86" class="sub">1. EOS-Safe Async Scheduler</text>
-  <text x="38" y="106" class="mono">- Double-buffered lookahead</text>
-  <text x="38" y="122" class="mono">- Deferred EOS block release</text>
-  <text x="38" y="138" class="mono">- In-graph token patching</text>
-  <text x="38" y="154" class="mono">- Chunked Prefill + Preemption</text>
-  <text x="38" y="170" class="mono">- Lossless Prompt-Lookup Draft</text>
+  <!-- Column 1: Serving, Scheduler & BlockManager -->
+  <rect x="24" y="62" width="236" height="86" rx="7" fill="#f8fafc" stroke="#64748b" stroke-width="1.3"/>
+  <text x="38" y="83" class="sub">1. OpenAI HTTP/SSE Server</text>
+  <text x="38" y="102" class="mono">asyncio HTTP/1.1 + SSE stream</text>
+  <text x="38" y="118" class="mono">/v1/completions, /v1/chat/...</text>
+  <text x="38" y="134" class="mono">Stop holdback, disconnect free</text>
 
-  <rect x="24" y="206" width="236" height="160" rx="8" fill="#f8fafc" stroke="#64748b" stroke-width="1.5"/>
-  <text x="38" y="228" class="sub">2. BlockManager &amp; Prefix Cache</text>
-  <text x="38" y="248" class="mono">- Chained blake2b APC hashes</text>
-  <text x="38" y="265" class="mono">- Zero-copy refcounted blocks</text>
-  <text x="38" y="282" class="mono">- Ordered LRU eviction pool</text>
-  <text x="38" y="299" class="mono">- Speculative slot rollback</text>
-  <text x="38" y="316" class="mono">- Fast prepare_next_decode_slot</text>
-  <text x="38" y="333" class="mono">- Logical -&gt; Physical block_table</text>
-  <text x="38" y="350" class="mono">- Output: slot_mapping [T]</text>
+  <rect x="24" y="164" width="236" height="104" rx="7" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.3"/>
+  <text x="38" y="185" class="sub">2. ContinuousBatchScheduler</text>
+  <text x="38" y="204" class="mono">Mixed prefill + decode batches</text>
+  <text x="38" y="220" class="mono">Chunked prefill &amp; preemption</text>
+  <text x="38" y="236" class="mono">Async double-buffered overlap</text>
+  <text x="38" y="252" class="mono">Prompt-lookup n-gram drafting</text>
 
-  <path d="M 142 190 L 142 204" stroke="#475569" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
-  <path d="M 260 122 L 302 122 L 302 154" stroke="#475569" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
-  <path d="M 260 282 L 302 282 L 302 230" stroke="#475569" stroke-width="1.6" fill="none" marker-end="url(#arrow)"/>
+  <rect x="24" y="284" width="236" height="112" rx="7" fill="#f8fafc" stroke="#64748b" stroke-width="1.3"/>
+  <text x="38" y="305" class="sub">3. BlockManager &amp; Prefix Cache</text>
+  <text x="38" y="324" class="mono">Chained blake2b APC hashes</text>
+  <text x="38" y="340" class="mono">Refcounted LRU block pool</text>
+  <text x="38" y="356" class="mono">Speculative slot rollback</text>
+  <text x="38" y="372" class="mono">Deferred EOS block release</text>
+  <text x="38" y="388" class="mono">Logical -&gt; physical tables</text>
 
-  <!-- Column 2: Execution Paths -->
-  <rect x="302" y="64" width="388" height="302" rx="10" fill="#ecfdf5" stroke="#10b981" stroke-width="1.6"/>
-  <text x="318" y="88" class="sub">3. DecoderCausalLM (FP16 / W8A16 / True-Folded AWQ W4A16)</text>
+  <path d="M 142 148 L 142 162" stroke="#475569" stroke-width="1.4" fill="none" marker-end="url(#arrow)"/>
+  <path d="M 142 268 L 142 282" stroke="#475569" stroke-width="1.4" fill="none" marker-end="url(#arrow)"/>
+  <path d="M 260 216 L 300 216" stroke="#475569" stroke-width="1.4" fill="none" marker-end="url(#arrow)"/>
+  <path d="M 260 340 L 284 340 L 284 252 L 300 252" stroke="#475569" stroke-width="1.4" fill="none" marker-end="url(#arrow)"/>
 
-  <rect x="320" y="102" width="352" height="48" rx="6" fill="#ffffff" stroke="#059669" stroke-width="1.2"/>
-  <rect x="328" y="109" width="90" height="18" rx="4" fill="#059669"/>
-  <text x="334" y="122" class="badge">TRITON FUSED</text>
-  <text x="424" y="122" class="sub">W4-AWQ SplitK=4, W8 &amp; RoPE+Had</text>
-  <text x="328" y="140" class="mono">[G,N] scales | evict_first | In-place Norm | RoPE+Had+KV</text>
+  <!-- Column 2: Model & Triton / CUDA Graph Execution -->
+  <rect x="302" y="62" width="390" height="334" rx="8" fill="#f0fdfa" stroke="#0d9488" stroke-width="1.4"/>
+  <text x="318" y="85" class="sub">4. DecoderCausalLM &amp; Triton Execution (FP16 / W8A16 / AWQ W4A16)</text>
 
-  <rect x="320" y="160" width="170" height="134" rx="6" fill="#ffffff" stroke="#0284c7" stroke-width="1.3"/>
-  <rect x="328" y="168" width="112" height="18" rx="4" fill="#0284c7"/>
-  <text x="334" y="181" class="badge">PIECEWISE [64..1536]</text>
-  <text x="328" y="202" class="sub">Shared Workspace PW</text>
-  <text x="328" y="219" class="mono">- Tensor Core tl.dot</text>
-  <text x="328" y="235" class="mono">- Pinned zero-alloc meta</text>
-  <text x="328" y="251" class="mono">- Shifted causal verify</text>
-  <text x="328" y="267" class="mono">- Supports INT8-Had</text>
-  <text x="328" y="283" class="mono">- Speculative multi-tok</text>
+  <rect x="320" y="99" width="354" height="58" rx="6" fill="#ffffff" stroke="#0d9488" stroke-width="1.1"/>
+  <rect x="328" y="106" width="94" height="17" rx="3" fill="#0d9488"/>
+  <text x="334" y="118" class="tag">TRITON KERNELS</text>
+  <text x="430" y="118" class="sub">Fused Linear, Norm &amp; RoPE Ops</text>
+  <text x="328" y="135" class="mono">Split-K + Add+RMSNorm | evict_first | GateUp+SiLU</text>
+  <text x="328" y="149" class="mono">RoPE + Hadamard + KV write | W4 [G,N] scales/mins</text>
 
-  <rect x="502" y="160" width="170" height="134" rx="6" fill="#ffffff" stroke="#059669" stroke-width="1.3"/>
-  <rect x="510" y="168" width="126" height="18" rx="4" fill="#059669"/>
-  <text x="516" y="181" class="badge">GREEDY DECODE GRAPH</text>
-  <text x="510" y="202" class="sub">GQA tl.dot + Split-K</text>
-  <text x="510" y="219" class="mono">- Double-buf H2D &amp; D2H</text>
-  <text x="510" y="235" class="mono">- Pow2 Split-K (0 JIT)</text>
-  <text x="510" y="251" class="mono">- Pre-folded H_D W_O</text>
-  <text x="510" y="267" class="mono">- Zero [B,V] logits buf</text>
-  <text x="510" y="283" class="mono">- W4/W8/FP16 Argmax</text>
+  <rect x="320" y="168" width="171" height="142" rx="6" fill="#ffffff" stroke="#0284c7" stroke-width="1.2"/>
+  <rect x="328" y="176" width="122" height="17" rx="3" fill="#0284c7"/>
+  <text x="334" y="188" class="tag">PIECEWISE [32..1536]</text>
+  <text x="328" y="209" class="sub">Prefill / Mixed / Verify</text>
+  <text x="328" y="226" class="mono">- Shared token workspace</text>
+  <text x="328" y="242" class="mono">- tl.dot paged prefill</text>
+  <text x="328" y="258" class="mono">- Pinned metadata H2D</text>
+  <text x="328" y="274" class="mono">- Causal draft verify</text>
+  <text x="328" y="290" class="mono">- FP16 / INT8 / INT8-Had</text>
 
-  <rect x="320" y="304" width="352" height="50" rx="6" fill="#ffffff" stroke="#9333ea" stroke-width="1.2"/>
-  <text x="332" y="323" class="sub">Fused LM-Head + Block-Argmax &amp; Tied W4/W8 Embed</text>
-  <text x="332" y="340" class="mono">0.34ms W4 / 0.53ms W8 / 1.04ms FP16 | Lazy sampling graphs</text>
+  <rect x="503" y="168" width="171" height="142" rx="6" fill="#ffffff" stroke="#0d9488" stroke-width="1.2"/>
+  <rect x="511" y="176" width="124" height="17" rx="3" fill="#0d9488"/>
+  <text x="517" y="188" class="tag">FULL DECODE [2..64]</text>
+  <text x="511" y="209" class="sub">GQA tl.dot + Split-K</text>
+  <text x="511" y="226" class="mono">- Double-buf H2D / D2H</text>
+  <text x="511" y="242" class="mono">- In-graph token patch</text>
+  <text x="511" y="258" class="mono">- Pow2 FlashDecoding</text>
+  <text x="511" y="274" class="mono">- Pre-folded H_D W_O</text>
+  <text x="511" y="290" class="mono">- Lazy sampling graphs</text>
 
-  <!-- Column 3: Physical GPU Memory Pool -->
-  <rect x="716" y="64" width="240" height="302" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="1.5"/>
-  <text x="730" y="88" class="sub">4. Memory Pools (GPU)</text>
-  <text x="730" y="108" class="mono">KV [blks+1, B_blk, H_kv, D]</text>
+  <rect x="320" y="320" width="354" height="62" rx="6" fill="#ffffff" stroke="#6366f1" stroke-width="1.1"/>
+  <text x="332" y="340" class="sub">Fused LM-Head + Block-Argmax &amp; Tied Embeddings</text>
+  <text x="332" y="357" class="mono">2-stage vocab argmax (FP16 / W8 / W4): no [B, V] logits write</text>
+  <text x="332" y="372" class="mono">Single-kernel W4A16 tied embedding; shared QKV/GateUp storage</text>
 
-  <rect x="730" y="122" width="212" height="106" rx="6" fill="#ffffff" stroke="#f59e0b" stroke-width="1"/>
-  <text x="740" y="140" class="sub">Throughput &amp; Peak VRAM</text>
-  <text x="740" y="157" class="mono">FP16 Graph : 1427-1504 t/s</text>
-  <text x="740" y="173" class="mono">INT8-Had   : 1541 tok/s</text>
-  <text x="740" y="189" class="mono">W8A16 Graph: 2523 t/s (597MB)</text>
-  <text x="740" y="205" class="mono">W4-AWQ Grph: 3018 t/s (455MB)</text>
-  <text x="740" y="220" class="mono">RAG Spec   : 3371 t/s (0.95ms)</text>
+  <!-- Column 3: Physical GPU Memory -->
+  <rect x="718" y="62" width="238" height="334" rx="8" fill="#fffbeb" stroke="#d97706" stroke-width="1.3"/>
+  <text x="732" y="85" class="sub">5. GPU Memory Pools</text>
 
-  <rect x="730" y="236" width="212" height="68" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1"/>
-  <text x="740" y="254" class="sub">Scratch Sink &amp; PW Pool</text>
-  <text x="740" y="271" class="mono">Sink block isolates padding</text>
-  <text x="740" y="286" class="mono">Shared PW [1536] + 8 buckets</text>
+  <rect x="732" y="99" width="210" height="92" rx="6" fill="#ffffff" stroke="#d97706" stroke-width="1"/>
+  <text x="742" y="118" class="sub">PagedKVCachePool</text>
+  <text x="742" y="135" class="mono">[blocks+1, B_blk, H_kv, D]</text>
+  <text x="742" y="151" class="mono">FP16 / BF16, INT8 per-head,</text>
+  <text x="742" y="167" class="mono">or INT8-Had (group_size=16)</text>
+  <text x="742" y="183" class="mono">+1 scratch sink for padding</text>
 
-  <rect x="730" y="312" width="212" height="42" rx="6" fill="#f3e8ff" stroke="#9333ea" stroke-width="1"/>
-  <text x="740" y="330" class="mono">True-Folded AWQ: 0 runtime</text>
-  <text x="740" y="344" class="mono">scale ops | -62.3% VRAM</text>
+  <rect x="732" y="203" width="210" height="84" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1"/>
+  <text x="742" y="222" class="sub">Quantized Weight Buffers</text>
+  <text x="742" y="239" class="mono">Shared fused QKV &amp; GateUp</text>
+  <text x="742" y="255" class="mono">W8A16 per-channel int8</text>
+  <text x="742" y="271" class="mono">Folded AWQ W4A16 (g32)</text>
 
-  <path d="M 672 226 L 714 226" stroke="#059669" stroke-width="1.6" fill="none" marker-end="url(#arrow-green)" marker-start="url(#arrow-green)"/>
+  <rect x="732" y="299" width="210" height="83" rx="6" fill="#ffffff" stroke="#94a3b8" stroke-width="1"/>
+  <text x="742" y="318" class="sub">Graph &amp; Staging Buffers</text>
+  <text x="742" y="335" class="mono">Shared CUDA graph pool</text>
+  <text x="742" y="351" class="mono">Pinned host [2, 5, bucket]</text>
+  <text x="742" y="367" class="mono">Explicit engine.close()</text>
 
-  <rect x="24" y="384" width="932" height="44" rx="6" fill="#f1f5f9" stroke="#cbd5e1" stroke-width="1"/>
-  <text x="38" y="411" class="label">Validated on Real Qwen2.5-0.5B-Instruct (RTX 4070 Laptop 8 GB): W4-AWQ 3018.4 tok/s (2.26x vs vLLM, 455 MB) | W8A16 2523.6 tok/s (597 MB, -0.43% PPL) | INT8-Had 1540.7 tok/s</text>
+  <path d="M 674 238 L 716 238" stroke="#0d9488" stroke-width="1.5" fill="none" marker-end="url(#arrow-teal)" marker-start="url(#arrow-teal)"/>
 </svg>

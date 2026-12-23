@@ -174,7 +174,7 @@ def evaluate_autoregressive_ppl(
         model, token_stream, seq_len, prefix_warmup, "int8_had", use_triton
     )
 
-    # Evaluate True-Folded AWQ W4A16 on a fresh FP16 copy using strictly disjoint calibration texts
+    # Evaluate folded AWQ W4A16 on a fresh FP16 copy using disjoint calibration texts
     del model
     torch.cuda.empty_cache()
     model_awq = load_hf_weights(model_dir, device="cuda", dtype=torch.float16)

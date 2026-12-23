@@ -534,6 +534,180 @@ if TRITON_AVAILABLE:
         tl.store(out_ptr + t_idx * stride_om + col_lo * stride_ok, w_lo)
         tl.store(out_ptr + t_idx * stride_om + col_hi * stride_ok, w_hi)
 
+    @triton.jit
+    def _w4a16_bk128_fused_gate_up_silu_kernel(
+        a_ptr,
+        w_packed_ptr,
+        scales_t_ptr,
+        mins_t_ptr,
+        out_ptr,
+        M,
+        I,
+        K,
+        stride_am,
+        stride_ak,
+        stride_wn,
+        stride_wk2,
+        stride_sg,
+        stride_sn,
+        stride_om,
+        stride_oi,
+        GROUP_SIZE: tl.constexpr,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+    ) -> None:
+        """Fused W4A16 BK=128 Gate+Up projection + SiLU(gate)*up in a single pass."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        offs_hk = tl.arange(0, 64)
+        m_mask = offs_m < M
+        n_mask = offs_n < I
+        offs_u = I + offs_n
+
+        acc_g = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        acc_u = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for kb in range(0, K // 128):
+            k_base = kb * 128
+            k2_base = kb * 64
+            a_lo = tl.load(
+                a_ptr + offs_m[:, None] * stride_am + (k_base + offs_hk[None, :]) * stride_ak,
+                mask=m_mask[:, None],
+                other=0.0,
+            )
+            a_hi = tl.load(
+                a_ptr + offs_m[:, None] * stride_am + (k_base + 64 + offs_hk[None, :]) * stride_ak,
+                mask=m_mask[:, None],
+                other=0.0,
+            )
+            pg = tl.load(
+                w_packed_ptr
+                + offs_n[:, None] * stride_wn
+                + (k2_base + offs_hk[None, :]) * stride_wk2,
+                mask=n_mask[:, None],
+                other=0,
+                eviction_policy="evict_first",
+            ).to(tl.int32)
+            if GROUP_SIZE == 64:
+                g0 = kb * 2
+                sc_lo = tl.load(
+                    scales_t_ptr + g0 * stride_sg + offs_n * stride_sn, mask=n_mask, other=1.0
+                ).to(a_lo.dtype)[:, None]
+                mn_lo = tl.load(
+                    mins_t_ptr + g0 * stride_sg + offs_n * stride_sn, mask=n_mask, other=0.0
+                ).to(a_lo.dtype)[:, None]
+                sc_hi = tl.load(
+                    scales_t_ptr + (g0 + 1) * stride_sg + offs_n * stride_sn,
+                    mask=n_mask,
+                    other=1.0,
+                ).to(a_hi.dtype)[:, None]
+                mn_hi = tl.load(
+                    mins_t_ptr + (g0 + 1) * stride_sg + offs_n * stride_sn, mask=n_mask, other=0.0
+                ).to(a_hi.dtype)[:, None]
+            else:
+                g0 = kb * 4
+                is_first = offs_hk[None, :] < 32
+                sc0 = tl.load(
+                    scales_t_ptr + (g0 + 0) * stride_sg + offs_n * stride_sn, mask=n_mask, other=1.0
+                ).to(a_lo.dtype)[:, None]
+                sc1 = tl.load(
+                    scales_t_ptr + (g0 + 1) * stride_sg + offs_n * stride_sn, mask=n_mask, other=1.0
+                ).to(a_lo.dtype)[:, None]
+                sc2 = tl.load(
+                    scales_t_ptr + (g0 + 2) * stride_sg + offs_n * stride_sn, mask=n_mask, other=1.0
+                ).to(a_hi.dtype)[:, None]
+                sc3 = tl.load(
+                    scales_t_ptr + (g0 + 3) * stride_sg + offs_n * stride_sn, mask=n_mask, other=1.0
+                ).to(a_hi.dtype)[:, None]
+                mn0 = tl.load(
+                    mins_t_ptr + (g0 + 0) * stride_sg + offs_n * stride_sn, mask=n_mask, other=0.0
+                ).to(a_lo.dtype)[:, None]
+                mn1 = tl.load(
+                    mins_t_ptr + (g0 + 1) * stride_sg + offs_n * stride_sn, mask=n_mask, other=0.0
+                ).to(a_lo.dtype)[:, None]
+                mn2 = tl.load(
+                    mins_t_ptr + (g0 + 2) * stride_sg + offs_n * stride_sn, mask=n_mask, other=0.0
+                ).to(a_hi.dtype)[:, None]
+                mn3 = tl.load(
+                    mins_t_ptr + (g0 + 3) * stride_sg + offs_n * stride_sn, mask=n_mask, other=0.0
+                ).to(a_hi.dtype)[:, None]
+                sc_lo = tl.where(is_first, sc0, sc1)
+                mn_lo = tl.where(is_first, mn0, mn1)
+                sc_hi = tl.where(is_first, sc2, sc3)
+                mn_hi = tl.where(is_first, mn2, mn3)
+
+            wg_lo = (pg & 0x0F).to(a_lo.dtype) * sc_lo + mn_lo
+            wg_hi = ((pg >> 4) & 0x0F).to(a_hi.dtype) * sc_hi + mn_hi
+            acc_g += tl.dot(a_lo, tl.trans(wg_lo)) + tl.dot(a_hi, tl.trans(wg_hi))
+
+            pu = tl.load(
+                w_packed_ptr
+                + offs_u[:, None] * stride_wn
+                + (k2_base + offs_hk[None, :]) * stride_wk2,
+                mask=n_mask[:, None],
+                other=0,
+                eviction_policy="evict_first",
+            ).to(tl.int32)
+            if GROUP_SIZE == 64:
+                g0 = kb * 2
+                sc_lo = tl.load(
+                    scales_t_ptr + g0 * stride_sg + offs_u * stride_sn, mask=n_mask, other=1.0
+                ).to(a_lo.dtype)[:, None]
+                mn_lo = tl.load(
+                    mins_t_ptr + g0 * stride_sg + offs_u * stride_sn, mask=n_mask, other=0.0
+                ).to(a_lo.dtype)[:, None]
+                sc_hi = tl.load(
+                    scales_t_ptr + (g0 + 1) * stride_sg + offs_u * stride_sn,
+                    mask=n_mask,
+                    other=1.0,
+                ).to(a_hi.dtype)[:, None]
+                mn_hi = tl.load(
+                    mins_t_ptr + (g0 + 1) * stride_sg + offs_u * stride_sn, mask=n_mask, other=0.0
+                ).to(a_hi.dtype)[:, None]
+            else:
+                g0 = kb * 4
+                is_first = offs_hk[None, :] < 32
+                sc0 = tl.load(
+                    scales_t_ptr + (g0 + 0) * stride_sg + offs_u * stride_sn, mask=n_mask, other=1.0
+                ).to(a_lo.dtype)[:, None]
+                sc1 = tl.load(
+                    scales_t_ptr + (g0 + 1) * stride_sg + offs_u * stride_sn, mask=n_mask, other=1.0
+                ).to(a_lo.dtype)[:, None]
+                sc2 = tl.load(
+                    scales_t_ptr + (g0 + 2) * stride_sg + offs_u * stride_sn, mask=n_mask, other=1.0
+                ).to(a_hi.dtype)[:, None]
+                sc3 = tl.load(
+                    scales_t_ptr + (g0 + 3) * stride_sg + offs_u * stride_sn, mask=n_mask, other=1.0
+                ).to(a_hi.dtype)[:, None]
+                mn0 = tl.load(
+                    mins_t_ptr + (g0 + 0) * stride_sg + offs_u * stride_sn, mask=n_mask, other=0.0
+                ).to(a_lo.dtype)[:, None]
+                mn1 = tl.load(
+                    mins_t_ptr + (g0 + 1) * stride_sg + offs_u * stride_sn, mask=n_mask, other=0.0
+                ).to(a_lo.dtype)[:, None]
+                mn2 = tl.load(
+                    mins_t_ptr + (g0 + 2) * stride_sg + offs_u * stride_sn, mask=n_mask, other=0.0
+                ).to(a_hi.dtype)[:, None]
+                mn3 = tl.load(
+                    mins_t_ptr + (g0 + 3) * stride_sg + offs_u * stride_sn, mask=n_mask, other=0.0
+                ).to(a_hi.dtype)[:, None]
+                sc_lo = tl.where(is_first, sc0, sc1)
+                mn_lo = tl.where(is_first, mn0, mn1)
+                sc_hi = tl.where(is_first, sc2, sc3)
+                mn_hi = tl.where(is_first, mn2, mn3)
+
+            wu_lo = (pu & 0x0F).to(a_lo.dtype) * sc_lo + mn_lo
+            wu_hi = ((pu >> 4) & 0x0F).to(a_hi.dtype) * sc_hi + mn_hi
+            acc_u += tl.dot(a_lo, tl.trans(wu_lo)) + tl.dot(a_hi, tl.trans(wu_hi))
+
+        act = (acc_g * tl.sigmoid(acc_g)) * acc_u
+        tl.store(
+            out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_oi,
+            act.to(out_ptr.dtype.element_ty),
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
+
 
 def quantize_weight_int4_asym_coalesced(
     weight: torch.Tensor,
@@ -694,12 +868,12 @@ def triton_w4a16_linear(
 
     # Use deterministic Split-K=4 on small-N, large-K decode projections (e.g. down_proj)
     # to saturate all SMs on consumer GPUs (cuts 24-layer W4 MLP by ~25%).
-    if can_bk128 and m_rows <= 16 and n_out <= 1280 and k_in >= 2048:
+    if can_bk128 and m_rows <= 32 and n_out <= 1280 and k_in >= 2048:
         split_k = 4
         block_m = 16
         block_n = 32
         mid = torch.empty((m_rows, split_k, n_out), device=x.device, dtype=torch.float32)
-        _w4a16_bk128_splitk_s1_kernel[(1, triton.cdiv(n_out, block_n), split_k)](
+        _w4a16_bk128_splitk_s1_kernel[(triton.cdiv(m_rows, block_m), triton.cdiv(n_out, block_n), split_k)](
             x_2d,
             w_packed,
             scales_t,
@@ -888,7 +1062,57 @@ def triton_w4a16_fused_gate_up_silu(
     group_size: int = 32,
     tile_k: int = 128,
 ) -> torch.Tensor:
-    """Compute silu(x @ W_gate_4bit.T) * (x @ W_up_4bit.T) via coalesced W4A16 + Triton SiLU."""
+    """Compute silu(x @ W_gate_4bit.T) * (x @ W_up_4bit.T) via fused W4A16 Triton kernel."""
+    inter = w_packed.shape[0] // 2
+    k_in = w_packed.shape[1] * 2
+    out_shape = (*x.shape[:-1], inter)
+    x_2d = x.contiguous().view(-1, k_in)
+    m_rows = x_2d.shape[0]
+    if m_rows == 0:
+        return torch.empty(out_shape, device=x.device, dtype=x.dtype)
+
+    can_fused = (
+        TRITON_AVAILABLE
+        and x.is_cuda
+        and w_packed.is_cuda
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and tile_k == 128
+        and group_size in (32, 64)
+        and k_in % 128 == 0
+        and 0 < m_rows <= 32
+        and inter >= 64
+    )
+    if can_fused:
+        out = torch.empty((m_rows, inter), device=x.device, dtype=x.dtype)
+        block_m = 16
+        block_n = 32
+        _w4a16_bk128_fused_gate_up_silu_kernel[
+            (triton.cdiv(m_rows, block_m), triton.cdiv(inter, block_n))
+        ](
+            x_2d,
+            w_packed,
+            scales_t,
+            mins_t,
+            out,
+            m_rows,
+            inter,
+            k_in,
+            x_2d.stride(0),
+            x_2d.stride(1),
+            w_packed.stride(0),
+            w_packed.stride(1),
+            scales_t.stride(0),
+            scales_t.stride(1),
+            out.stride(0),
+            out.stride(1),
+            GROUP_SIZE=group_size,
+            BLOCK_M=block_m,
+            BLOCK_N=block_n,
+            num_warps=4,
+            num_stages=2,
+        )
+        return out.view(*out_shape)
+
     gu = triton_w4a16_linear(
         x, w_packed, scales_t, mins_t, group_size=group_size, tile_k=tile_k
     )
@@ -924,7 +1148,7 @@ def triton_w4a16_linear_add_rmsnorm(
         and tile_k == 128
         and group_size in (32, 64)
         and k_in % 128 == 0
-        and 0 < m_rows <= 16
+        and 0 < m_rows <= 32
         and 0 < n_out <= 1280
         and k_in >= 2048
     )
@@ -940,7 +1164,7 @@ def triton_w4a16_linear_add_rmsnorm(
     res_2d = residual.view(m_rows, n_out)
     mid = torch.empty((m_rows, split_k, n_out), device=x.device, dtype=torch.float32)
     norm_out = torch.empty((m_rows, n_out), device=x.device, dtype=residual.dtype)
-    _w4a16_bk128_splitk_s1_kernel[(1, triton.cdiv(n_out, block_n), split_k)](
+    _w4a16_bk128_splitk_s1_kernel[(triton.cdiv(m_rows, block_m), triton.cdiv(n_out, block_n), split_k)](
         x_2d,
         w_packed,
         scales_t,

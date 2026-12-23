@@ -11,6 +11,7 @@ from lite_paged_infer.kernels import (
     TRITON_AVAILABLE,
     quantize_weight_int4_asym_coalesced,
     quantize_weight_int8_per_channel,
+    triton_fp16_fused_gate_up_silu,
     triton_fp16_linear_add_rmsnorm,
     triton_fp16_linear_evict,
     triton_fused_add_rms_norm_inplace,
@@ -313,10 +314,10 @@ class SwiGLU(nn.Module):
             )
         if self._gate_up_w8 is not None:
             assert self._gate_up_s is not None and self._down_w8 is not None and self._down_s is not None
-            gu = triton_w8a16_linear(x, self._gate_up_w8, self._gate_up_s)
             if use_triton and TRITON_AVAILABLE and x.is_cuda:
-                act = triton_silu_and_mul(gu)
+                act = triton_w8a16_fused_gate_up_silu(x, self._gate_up_w8, self._gate_up_s)
             else:
+                gu = triton_w8a16_linear(x, self._gate_up_w8, self._gate_up_s)
                 gate, up = gu.chunk(2, dim=-1)
                 act = F.silu(gate) * up
             return triton_w8a16_linear(act, self._down_w8, self._down_s)
@@ -326,8 +327,7 @@ class SwiGLU(nn.Module):
             and self._gate_up_weight.dtype == x.dtype
         ):
             if use_triton and TRITON_AVAILABLE and x.is_cuda:
-                gu = triton_fp16_linear_evict(x, self._gate_up_weight)
-                act = triton_silu_and_mul(gu)
+                act = triton_fp16_fused_gate_up_silu(x, self._gate_up_weight)
             else:
                 gu = F.linear(x, self._gate_up_weight)
                 gate, up = gu.chunk(2, dim=-1)
@@ -377,10 +377,10 @@ class SwiGLU(nn.Module):
                 and self._down_w8 is not None
                 and self._down_s is not None
             )
-            gu = triton_w8a16_linear(x, self._gate_up_w8, self._gate_up_s)
             if use_triton and TRITON_AVAILABLE and x.is_cuda:
-                act = triton_silu_and_mul(gu)
+                act = triton_w8a16_fused_gate_up_silu(x, self._gate_up_w8, self._gate_up_s)
             else:
+                gu = triton_w8a16_linear(x, self._gate_up_w8, self._gate_up_s)
                 gate, up = gu.chunk(2, dim=-1)
                 act = F.silu(gate) * up
             return triton_w8a16_linear_add_rmsnorm(
@@ -393,8 +393,7 @@ class SwiGLU(nn.Module):
             and self.down_proj.weight is not None
         ):
             if use_triton and TRITON_AVAILABLE and x.is_cuda:
-                gu = triton_fp16_linear_evict(x, self._gate_up_weight)
-                act = triton_silu_and_mul(gu)
+                act = triton_fp16_fused_gate_up_silu(x, self._gate_up_weight)
                 return triton_fp16_linear_add_rmsnorm(
                     act, self.down_proj.weight, residual, norm_weight, eps=eps
                 )

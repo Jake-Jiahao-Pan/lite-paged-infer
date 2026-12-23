@@ -126,6 +126,72 @@ class TestModelLayers(unittest.TestCase):
         max_diff_llama = (hf_logits_l - our_logits_l).abs().max().item()
         self.assertLess(max_diff_llama, 1e-5)
 
+    def test_hf_safetensors_meta_loader(self) -> None:
+        import json
+        import tempfile
+        from pathlib import Path
+        from safetensors.torch import save_file
+
+        from lite_paged_infer.model.hf_loader import load_hf_weights
+
+        cfg = ModelConfig(
+            vocab_size=256,
+            hidden_size=64,
+            intermediate_size=128,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            max_position_embeddings=128,
+            rms_norm_eps=1e-6,
+            rope_theta=1000000.0,
+            tie_word_embeddings=True,
+            attention_bias=True,
+        )
+        ref = DecoderCausalLM.from_random(cfg, device="cpu", dtype=torch.bfloat16, seed=9)
+        sd = {k: v.detach().cpu() for k, v in ref.state_dict().items() if k != "lm_head.weight"}
+
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp)
+            save_file(sd, str(p / "model.safetensors"))
+            (p / "config.json").write_text(
+                json.dumps(
+                    {
+                        "model_type": "qwen2",
+                        "vocab_size": cfg.vocab_size,
+                        "hidden_size": cfg.hidden_size,
+                        "intermediate_size": cfg.intermediate_size,
+                        "num_hidden_layers": cfg.num_hidden_layers,
+                        "num_attention_heads": cfg.num_attention_heads,
+                        "num_key_value_heads": cfg.num_key_value_heads,
+                        "max_position_embeddings": cfg.max_position_embeddings,
+                        "rms_norm_eps": cfg.rms_norm_eps,
+                        "rope_theta": cfg.rope_theta,
+                        "tie_word_embeddings": True,
+                        "eos_token_id": cfg.eos_token_id,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            dev = "cuda" if torch.cuda.is_available() else "cpu"
+            dt = torch.float16 if dev == "cuda" else torch.float32
+            loaded = load_hf_weights(p, device=dev, dtype=dt)
+            self.assertIs(loaded.lm_head.weight, loaded.model.embed_tokens.weight)
+            self.assertEqual(loaded.model.rotary_emb.cos_cached.device.type, dev)
+
+            ids = torch.tensor([[1, 5, 19, 42]], device=dev, dtype=torch.long)
+            for p_ref in ref.parameters():
+                p_ref.data = p_ref.data.to(device=dev, dtype=dt)
+            ref.model.rotary_emb = RotaryEmbedding(
+                head_dim=cfg.head_dim,
+                max_position_embeddings=cfg.max_position_embeddings,
+                base=cfg.rope_theta,
+            ).to(device=dev)
+            if cfg.tie_word_embeddings:
+                ref.lm_head.weight = ref.model.embed_tokens.weight
+            with torch.inference_mode():
+                diff = (loaded(ids) - ref(ids)).abs().max().item()
+            self.assertEqual(diff, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()

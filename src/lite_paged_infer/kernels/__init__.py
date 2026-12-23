@@ -25,6 +25,7 @@ from lite_paged_infer.kernels.triton_w4a16 import (
 )
 from lite_paged_infer.kernels.triton_w8a16 import (
     quantize_weight_int8_per_channel,
+    triton_fp16_fused_gate_up_silu,
     triton_fp16_linear_add_rmsnorm,
     triton_fp16_linear_evict,
     triton_lm_head_argmax,
@@ -48,6 +49,7 @@ __all__ = [
     "triton_w8a16_linear",
     "triton_w8a16_linear_add_rmsnorm",
     "triton_w8a16_fused_gate_up_silu",
+    "triton_fp16_fused_gate_up_silu",
     "triton_fp16_linear_evict",
     "triton_fp16_linear_add_rmsnorm",
     "triton_lm_head_argmax",

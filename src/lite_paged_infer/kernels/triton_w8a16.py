@@ -490,15 +490,81 @@ if TRITON_AVAILABLE:
         )
 
 
+    @triton.jit
+    def _fp16_fused_gate_up_silu_kernel(
+        a_ptr,
+        w_ptr,
+        out_ptr,
+        M,
+        I,
+        K,
+        stride_am,
+        stride_ak,
+        stride_wn,
+        stride_wk,
+        stride_om,
+        stride_oi,
+        BLOCK_M: tl.constexpr,
+        BLOCK_N: tl.constexpr,
+        BLOCK_K: tl.constexpr,
+    ) -> None:
+        """Fused FP16/BF16 Gate+Up projection + SiLU(gate)*up in a single kernel pass."""
+        pid_m = tl.program_id(0)
+        pid_n = tl.program_id(1)
+        offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
+        offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+        m_mask = offs_m < M
+        n_mask = offs_n < I
+
+        acc_g = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        acc_u = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
+        for k0 in range(0, K, BLOCK_K):
+            offs_k = k0 + tl.arange(0, BLOCK_K)
+            k_mask = offs_k < K
+            a = tl.load(
+                a_ptr + offs_m[:, None] * stride_am + offs_k[None, :] * stride_ak,
+                mask=m_mask[:, None] & k_mask[None, :],
+                other=0.0,
+            )
+            wg = tl.load(
+                w_ptr + offs_n[:, None] * stride_wn + offs_k[None, :] * stride_wk,
+                mask=n_mask[:, None] & k_mask[None, :],
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            wu = tl.load(
+                w_ptr + (I + offs_n[:, None]) * stride_wn + offs_k[None, :] * stride_wk,
+                mask=n_mask[:, None] & k_mask[None, :],
+                other=0.0,
+                eviction_policy="evict_first",
+            )
+            acc_g += tl.dot(a, tl.trans(wg))
+            acc_u += tl.dot(a, tl.trans(wu))
+
+        act = (acc_g * tl.sigmoid(acc_g)) * acc_u
+        tl.store(
+            out_ptr + offs_m[:, None] * stride_om + offs_n[None, :] * stride_oi,
+            act.to(out_ptr.dtype.element_ty),
+            mask=m_mask[:, None] & n_mask[None, :],
+        )
+
+
 def quantize_weight_int8_per_channel(
     weight: torch.Tensor,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Quantize a 2D [N, K] linear/embedding weight into symmetric per-channel INT8."""
-    w_f32 = weight.detach().to(torch.float32)
-    max_abs = w_f32.abs().amax(dim=-1)
-    scales = (max_abs / 127.0).clamp_min(1e-8)
-    w_q = torch.clamp(torch.round(w_f32 / scales[:, None]), -127, 127).to(torch.int8).contiguous()
-    return w_q, scales.to(dtype=weight.dtype).contiguous()
+    n_out, k_in = weight.shape
+    w_q = torch.empty((n_out, k_in), device=weight.device, dtype=torch.int8)
+    scales = torch.empty((n_out,), device=weight.device, dtype=weight.dtype)
+    # Chunk large matrices (e.g. 152K-vocab tied embed/lm_head) to avoid temporary FP32 VRAM spikes.
+    chunk_rows = 16384
+    for r0 in range(0, n_out, chunk_rows):
+        r1 = min(r0 + chunk_rows, n_out)
+        w_f32 = weight[r0:r1].detach().to(torch.float32)
+        sc = (w_f32.abs().amax(dim=-1) / 127.0).clamp_min(1e-8)
+        w_q[r0:r1] = torch.clamp(torch.round(w_f32 / sc[:, None]), -127, 127).to(torch.int8)
+        scales[r0:r1] = sc.to(dtype=weight.dtype)
+    return w_q.contiguous(), scales.contiguous()
 
 
 def triton_w8a16_linear(
@@ -539,13 +605,13 @@ def triton_w8a16_linear(
         return c_out.view(*out_shape)
 
     # Deterministic Split-K=4 saturates all SMs on small-N, large-K decode projections (e.g. down_proj).
-    if m_rows <= 16 and n_out <= 1280 and k_in >= 2048:
+    if m_rows <= 32 and n_out <= 1280 and k_in >= 2048:
         split_k = 4
         block_m = 16
         block_n = 32
         block_k = 128
         mid = torch.empty((m_rows, split_k, n_out), device=x.device, dtype=torch.float32)
-        _w8a16_splitk_s1_kernel[(1, triton.cdiv(n_out, block_n), split_k)](
+        _w8a16_splitk_s1_kernel[(triton.cdiv(m_rows, block_m), triton.cdiv(n_out, block_n), split_k)](
             x_2d,
             w_q,
             mid,
@@ -654,8 +720,8 @@ def triton_w8a16_fused_gate_up_silu(
         return F.silu(gate) * up
 
     out = torch.empty((m_rows, inter), device=x.device, dtype=x.dtype)
-    block_m = 16 if m_rows <= 16 else 32
-    block_n = 64
+    block_m = 16
+    block_n = 32
     block_k = 128 if k_in >= 128 else 64
     grid = (triton.cdiv(m_rows, block_m), triton.cdiv(inter, block_n))
     _w8a16_fused_gate_up_silu_kernel[grid](
@@ -670,6 +736,62 @@ def triton_w8a16_fused_gate_up_silu(
         x_2d.stride(1),
         w_q.stride(0),
         w_q.stride(1),
+        out.stride(0),
+        out.stride(1),
+        BLOCK_M=block_m,
+        BLOCK_N=block_n,
+        BLOCK_K=block_k,
+        num_warps=4,
+        num_stages=2,
+    )
+    return out.view(*out_shape)
+
+
+def triton_fp16_fused_gate_up_silu(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+) -> torch.Tensor:
+    """Fused FP16/BF16 Gate+Up + SiLU(gate)*up for small-M decode (M <= 8), else evict_first + SiLU."""
+    inter = weight.shape[0] // 2
+    k_in = weight.shape[1]
+    out_shape = (*x.shape[:-1], inter)
+    x_2d = x.contiguous().view(-1, k_in)
+    m_rows = x_2d.shape[0]
+
+    can_fused = (
+        TRITON_AVAILABLE
+        and x.is_cuda
+        and weight.is_cuda
+        and x.dtype in (torch.float16, torch.bfloat16)
+        and weight.dtype == x.dtype
+        and 0 < m_rows <= 8
+        and inter >= 2048
+        and k_in >= 256
+    )
+    if not can_fused:
+        gu = triton_fp16_linear_evict(x, weight)
+        if TRITON_AVAILABLE and gu.is_cuda:
+            from lite_paged_infer.kernels.triton_fused_ops import triton_silu_and_mul
+
+            return triton_silu_and_mul(gu)
+        gate, up = gu.chunk(2, dim=-1)
+        return F.silu(gate) * up
+
+    out = torch.empty((m_rows, inter), device=x.device, dtype=x.dtype)
+    block_m = 16
+    block_n = 32
+    block_k = 128 if k_in >= 128 else 64
+    _fp16_fused_gate_up_silu_kernel[(1, triton.cdiv(inter, block_n))](
+        x_2d,
+        weight,
+        out,
+        m_rows,
+        inter,
+        k_in,
+        x_2d.stride(0),
+        x_2d.stride(1),
+        weight.stride(0),
+        weight.stride(1),
         out.stride(0),
         out.stride(1),
         BLOCK_M=block_m,
@@ -720,8 +842,8 @@ def triton_lm_head_argmax(
         block_k = 128 if k_in >= 128 else 64
     else:
         block_m = 16 if m_rows <= 16 else 32
-        block_n = 128 if m_rows >= 12 else 64
-        block_k = 64 if block_n == 128 else (128 if k_in >= 128 else 64)
+        block_n = 128 if vocab_size >= 128 else 64
+        block_k = 128 if k_in >= 128 else 64
 
     num_n_blocks = triton.cdiv(vocab_size, block_n)
     blk_val = torch.empty((m_rows, num_n_blocks), device=x.device, dtype=torch.float32)
@@ -784,7 +906,7 @@ def triton_w8a16_linear_add_rmsnorm(
         and residual.is_cuda
         and residual.is_contiguous()
         and x.dtype in (torch.float16, torch.bfloat16)
-        and 0 < m_rows <= 16
+        and 0 < m_rows <= 32
         and 0 < n_out <= 1280
         and k_in >= 512
     )
@@ -799,7 +921,7 @@ def triton_w8a16_linear_add_rmsnorm(
     res_2d = residual.view(m_rows, n_out)
     mid = torch.empty((m_rows, split_k, n_out), device=x.device, dtype=torch.float32)
     norm_out = torch.empty((m_rows, n_out), device=x.device, dtype=residual.dtype)
-    _w8a16_splitk_s1_kernel[(1, triton.cdiv(n_out, block_n), split_k)](
+    _w8a16_splitk_s1_kernel[(triton.cdiv(m_rows, block_m), triton.cdiv(n_out, block_n), split_k)](
         x_2d,
         w_q,
         mid,
@@ -908,7 +1030,7 @@ def triton_fp16_linear_add_rmsnorm(
     n_out, k_in = weight.shape
     x_2d = x.contiguous().view(-1, k_in)
     m_rows = x_2d.shape[0]
-    use_sk4 = 0 < m_rows <= 16 and 0 < n_out <= 1280 and k_in >= 2048
+    use_sk4 = 0 < m_rows <= 32 and 0 < n_out <= 1280 and k_in >= 2048
     use_sk2 = 0 < m_rows <= 8 and 0 < n_out <= 1280 and 512 <= k_in < 2048
     can_use = (
         TRITON_AVAILABLE
@@ -931,7 +1053,7 @@ def triton_fp16_linear_add_rmsnorm(
     res_2d = residual.view(m_rows, n_out)
     mid = torch.empty((m_rows, split_k, n_out), device=x.device, dtype=torch.float32)
     norm_out = torch.empty((m_rows, n_out), device=x.device, dtype=residual.dtype)
-    _fp16_splitk_s1_kernel[(1, triton.cdiv(n_out, block_n), split_k)](
+    _fp16_splitk_s1_kernel[(triton.cdiv(m_rows, block_m), triton.cdiv(n_out, block_n), split_k)](
         x_2d,
         weight,
         mid,
